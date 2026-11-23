@@ -60,6 +60,12 @@ tlm::tlm_sync_enum CPU::nb_transport_bw(tlm::tlm_generic_payload &trans,
 }
 
 void CPU::CPU_thread() {
+#ifdef ENABLE_AXI_PORT
+  // The Cycle6 core has its own clocked loop that takes interrupts on every
+  // clock edge. This loop would poll them every 10 ns instead, whatever the
+  // clock period is, so it is skipped here.
+  if (isPipelined()) return;
+#endif
 
   while (true) {
 

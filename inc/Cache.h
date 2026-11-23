@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <array>
+#include <cstring>
+#include <vector>
 
 namespace riscv_tlm {
 
@@ -98,15 +100,59 @@ public:
                 lfsr = static_cast<uint8_t>((lfsr << 1) | fb);
             }
         }
-        s[victim] = {true, tag, total_accesses, true, 1};
+        s[victim] = {true, tag, total_accesses, true, 1, false};
         if (policy_ == Policy::PLRU) plru_mark_mru(idx, victim);
         return false;
     }
 
     void flush() {
         for (auto& s : sets)
-            for (auto& line : s)
+            for (auto& line : s) {
                 line.valid = false;
+                line.data_valid = false;
+            }
+    }
+
+    // Line data, only used by the AXI port build. Normally the cache keeps
+    // tags only. enable_data() adds the data array. A new line has no valid
+    // data until fill() is called with the refill.
+    void enable_data() { data_.assign(SETS * WAYS * LINE_BYTES, 0); }
+    bool has_data() const { return !data_.empty(); }
+
+    static constexpr uint64_t line_base(uint64_t addr) { return addr & ~static_cast<uint64_t>(LINE_BYTES - 1); }
+
+    // Bytes of the line, or null if it is missing or still waiting for data.
+    // This is not counted as an access.
+    const uint8_t* line_data(uint64_t addr) const {
+        int w = find_way(addr);
+        if (w < 0) return nullptr;
+        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        if (!sets[idx][w].data_valid) return nullptr;
+        return &data_[(idx * WAYS + w) * LINE_BYTES];
+    }
+    // True if the tag is there, even if the data has not arrived yet.
+    bool tag_present(uint64_t addr) const { return find_way(addr) >= 0; }
+
+    // Store the refill data. Returns false if the line was evicted meanwhile.
+    bool fill(uint64_t addr, const uint8_t* bytes) {
+        int w = find_way(addr);
+        if (w < 0) return false;
+        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        std::memcpy(&data_[(idx * WAYS + w) * LINE_BYTES], bytes, LINE_BYTES);
+        sets[idx][w].data_valid = true;
+        return true;
+    }
+    // Update bytes of a line that is already there. Never allocates.
+    bool patch(uint64_t addr, uint64_t value, int size) {
+        int w = find_way(addr);
+        if (w < 0) return false;
+        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        if (!sets[idx][w].data_valid) return false;
+        uint8_t* line = &data_[(idx * WAYS + w) * LINE_BYTES];
+        const uint64_t off = addr & (LINE_BYTES - 1);
+        for (int i = 0; i < size && off + i < LINE_BYTES; i++)
+            line[off + i] = static_cast<uint8_t>(value >> (8 * i));
+        return true;
     }
 
     uint64_t get_accesses() const { return total_accesses; }
@@ -125,6 +171,7 @@ private:
         uint64_t lru_time{0}; // only maintained/consulted in LRU/MRU mode
         bool     ref_bit{false}; // only maintained/consulted in NRU mode
         uint64_t freq{0};        // only maintained/consulted in LFU mode
+        bool     data_valid{false}; // only used when enable_data() was called
     };
 
     // Tree-PLRU helpers (WAYS is asserted power-of-2 elsewhere in this
@@ -167,6 +214,15 @@ private:
     static constexpr int TAG_SHIFT   = log2c(LINE_BYTES) + log2c(SETS);
 
     std::array<std::array<Line, WAYS>, SETS> sets{};
+    std::vector<uint8_t> data_; // empty unless enable_data()
+
+    int find_way(uint64_t addr) const {
+        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        const uint64_t tag = addr >> TAG_SHIFT;
+        for (std::size_t w = 0; w < WAYS; w++)
+            if (sets[idx][w].valid && sets[idx][w].tag == tag) return static_cast<int>(w);
+        return -1;
+    }
     std::array<std::array<uint8_t, (WAYS > 1 ? WAYS - 1 : 1)>, SETS> plru_bits{};
     uint64_t total_accesses{0};
     uint64_t total_hits{0};

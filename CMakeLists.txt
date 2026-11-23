@@ -34,12 +34,25 @@ option(BUILD_ROBUST_HEX "Build robust_system_test hex images" ON)
 
 # Timing Model Selection (mutually exclusive). CYCLE6_AXI is the build validated
 # against the CVA6 RTL; LT, AT and CYCLE are the original RISC-V-TLM models.
-set(TIMING_MODEL "CYCLE6_AXI" CACHE STRING "CPU Timing Model: LT, AT, CYCLE, CYCLE6, CYCLE6_AXI, CYCLE6_AXI128, CYCLE6_AXI256, CYCLE6_AXI512, or CYCLE6_AXI1024")
-set_property(CACHE TIMING_MODEL PROPERTY STRINGS "LT" "AT" "CYCLE" "CYCLE6" "CYCLE6_AXI" "CYCLE6_AXI128" "CYCLE6_AXI256" "CYCLE6_AXI512" "CYCLE6_AXI1024")
+set(TIMING_MODEL "CYCLE6_AXI" CACHE STRING "CPU Timing Model: LT, AT, CYCLE, CYCLE6, CYCLE6_AXI, CYCLE6_AXI128, CYCLE6_AXI256, CYCLE6_AXI512, CYCLE6_AXI1024, or CYCLE6_AXIPORT")
+set_property(CACHE TIMING_MODEL PROPERTY STRINGS "LT" "AT" "CYCLE" "CYCLE6" "CYCLE6_AXI" "CYCLE6_AXI128" "CYCLE6_AXI256" "CYCLE6_AXI512" "CYCLE6_AXI1024" "CYCLE6_AXIPORT")
+# Cache geometry. Leave empty for the CVA6 default (I$ 16 KB, D$ 32 KB, 128 bit
+# lines). Line size in bits and cache size in bytes are the easy way. Sets and
+# line size in bytes also work. Everything must be a power of two.
+set(VP_ICACHE_LINE_BITS "" CACHE STRING "I$ line size in bits (default 128)")
+set(VP_ICACHE_SIZE_BYTES "" CACHE STRING "I$ size in bytes (default 16384, 4 ways)")
+set(VP_DCACHE_LINE_BITS "" CACHE STRING "D$ line size in bits (default 128)")
+set(VP_DCACHE_SIZE_BYTES "" CACHE STRING "D$ size in bytes (default 32768, 8 ways)")
+set(VP_ICACHE_SETS "" CACHE STRING "I$ sets, instead of the size")
+set(VP_ICACHE_LINE_BYTES "" CACHE STRING "I$ line size in bytes, instead of bits")
+set(VP_DCACHE_SETS "" CACHE STRING "D$ sets, instead of the size")
+set(VP_DCACHE_LINE_BYTES "" CACHE STRING "D$ line size in bytes, instead of bits")
+# AXI data width in bits, only used by the example platform in tools/axiport.
+set(AXIPORT_DATA_WIDTH "128" CACHE STRING "AXI data width for RISCV_VP_AXIPORT (64, 128, 256)")
 
 # Validate timing model
-if(NOT TIMING_MODEL MATCHES "^(LT|AT|CYCLE|CYCLE6|CYCLE6_AXI|CYCLE6_AXI128|CYCLE6_AXI256|CYCLE6_AXI512|CYCLE6_AXI1024)$")
-  message(FATAL_ERROR "Invalid TIMING_MODEL: ${TIMING_MODEL}. Must be LT, AT, CYCLE, CYCLE6, CYCLE6_AXI, CYCLE6_AXI128, CYCLE6_AXI256, CYCLE6_AXI512, or CYCLE6_AXI1024.")
+if(NOT TIMING_MODEL MATCHES "^(LT|AT|CYCLE|CYCLE6|CYCLE6_AXI|CYCLE6_AXI128|CYCLE6_AXI256|CYCLE6_AXI512|CYCLE6_AXI1024|CYCLE6_AXIPORT)$")
+  message(FATAL_ERROR "Invalid TIMING_MODEL: ${TIMING_MODEL}. Must be LT, AT, CYCLE, CYCLE6, CYCLE6_AXI, CYCLE6_AXI128, CYCLE6_AXI256, CYCLE6_AXI512, CYCLE6_AXI1024, or CYCLE6_AXIPORT.")
 endif()
 
 message(STATUS "========================================")
@@ -127,6 +140,14 @@ else()
   endif()
 endif()
 
+foreach(geo VP_ICACHE_SETS VP_ICACHE_LINE_BYTES VP_DCACHE_SETS VP_DCACHE_LINE_BYTES
+            VP_ICACHE_LINE_BITS VP_ICACHE_SIZE_BYTES VP_DCACHE_LINE_BITS VP_DCACHE_SIZE_BYTES)
+  if(NOT "${${geo}}" STREQUAL "")
+    target_compile_definitions(riscv_vp_core PUBLIC ${geo}=${${geo}})
+    message(STATUS "Cache geometry: ${geo}=${${geo}}")
+  endif()
+endforeach()
+
 # Allow deprecated IEEE API usages (SC_HAS_PROCESS etc.)
 target_compile_definitions(riscv_vp_core PRIVATE SC_ALLOW_DEPRECATED_IEEE_API)
 
@@ -186,6 +207,33 @@ if(ENABLE_PIPELINED_ISS)
     # in this target so the (unmodified, vendored) kit compiles clean.
     target_compile_options(riscv_vp_core PRIVATE -Wno-error -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
     message(STATUS "Pipelined ISS enabled with ${TIMING_MODEL} (matchlib AxiArbiter I\$/D\$ contention)")
+  elseif(TIMING_MODEL STREQUAL "CYCLE6_AXIPORT")
+    # Same pipeline as a standalone core with a matchlib AXI4 port
+    # (inc/axiport/cycle6_cva6.h). Everything goes over AXI, memory and
+    # peripherals live outside. Example platform: tools/axiport/axiport_tb.cpp.
+    set(MATCHLIB_KIT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/matchlib_kit")
+    if(NOT EXISTS "${MATCHLIB_KIT}/matchlib-main/cmod/include/axi/AxiArbiter.h")
+      message(FATAL_ERROR "${TIMING_MODEL} needs the vendored matchlib kit at ${MATCHLIB_KIT} (missing).")
+    endif()
+    target_sources(riscv_vp_core PRIVATE
+      src/CPU_P32_6_Cycle.cpp
+      src/CPU_P64_6_Cycle.cpp
+    )
+    target_include_directories(riscv_vp_core PUBLIC
+      ${MATCHLIB_KIT}/matchlib_examples/include
+      ${MATCHLIB_KIT}/matchlib-main/cmod/include
+      ${MATCHLIB_KIT}/matchlib_connections-master/include
+      ${MATCHLIB_KIT}/ac_types-master/include
+      ${MATCHLIB_KIT}/ac_simutils-master/include
+      ${MATCHLIB_KIT}/ac_math-master/include
+      ${MATCHLIB_KIT}/rapidjson-master/include
+      ${MATCHLIB_KIT}/Boost-Preprocessor-master/include
+    )
+    target_compile_definitions(riscv_vp_core PUBLIC
+      ENABLE_PIPELINED_ISS=1 ENABLE_CYCLE6_MODEL=1 ENABLE_AXI_CONTENTION=1 ENABLE_AXI_PORT=1
+      CONNECTIONS_ACCURATE_SIM=1 HLS_CATAPULT=1 ENABLE_AC_VCD_TRACE=0)
+    target_compile_options(riscv_vp_core PRIVATE -Wno-error -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
+    message(STATUS "Pipelined ISS enabled with CYCLE6_AXIPORT (standalone core, all traffic over a matchlib AXI4 port)")
   elseif(TIMING_MODEL STREQUAL "CYCLE")
     # CYCLE (Cycle-Accurate) model - uses blocking transport with cycle-accurate logic
     target_sources(riscv_vp_core PRIVATE 
@@ -225,6 +273,14 @@ target_sources(riscv_vp_core PRIVATE
 # Executables
 # =============================================================================
 
+if(TIMING_MODEL STREQUAL "CYCLE6_AXIPORT")
+  # RISCV_VP and RISCV_TLM need the TLM memory path, which this build does
+  # not have. Build the AXI example platform instead.
+  add_executable(RISCV_VP_AXIPORT tools/axiport/axiport_tb.cpp)
+  target_link_libraries(RISCV_VP_AXIPORT PRIVATE riscv_vp_core)
+  target_compile_definitions(RISCV_VP_AXIPORT PRIVATE AXIPORT_DATA_WIDTH=${AXIPORT_DATA_WIDTH})
+  target_compile_options(RISCV_VP_AXIPORT PRIVATE -O3 -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
+else()
 # Legacy simulator (uses non-pipelined LT CPU)
 add_executable(RISCV_TLM ${SRC_SIMULATOR})
 target_link_libraries(RISCV_TLM PRIVATE riscv_vp_core)
@@ -238,6 +294,7 @@ target_link_libraries(RISCV_VP PRIVATE riscv_vp_core)
 if(NOT MSVC)
   target_compile_options(RISCV_VP PRIVATE -O3)
 endif()
+endif() # not CYCLE6_AXIPORT
 
 # axi_external_demo -- standalone proof that the VP's AXI master logic can
 # drive a real external AXI port boundary correctly (Track D). Only built

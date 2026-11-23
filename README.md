@@ -110,6 +110,7 @@ found" until this `PATH` export is done — Ubuntu/Debian/Fedora desktops with a
 | 2-Stage Cycle | `CYCLE` | ~10 MIPS (not re-measured) | Basic hardware timing |
 | 6-Stage Cycle (Cycle6), fixed miss penalties | `CYCLE6` | ~1 MIPS on the Linux boot (140 s, as in the paper) | Full micro-arch model without the AXI refill path; not the validated configuration |
 | **6-Stage Cycle + real AXI refill timing** | `CYCLE6_AXI` (**default**) | ~0.3 MIPS on the Linux boot (about 7 min) | **The RTL-validated model this README describes**; I$/D$ refills go through the MatchLib AXI arbiter, see below |
+| 6-Stage Cycle as a standalone core with an AXI4 port | `CYCLE6_AXIPORT` | not measured | The core as a SystemC module for your own platform. All data goes over a matchlib AXI port, see [Standalone core](#standalone-core-with-a-matchlib-axi4-port-cycle6_axiport) |
 
 ---
 
@@ -488,6 +489,84 @@ Full investigation, including the earlier finding that a naively-calibrated AXI 
 
 ---
 
+## Standalone core with a matchlib AXI4 port (`CYCLE6_AXIPORT`)
+
+This is a second build of the same pipeline, packaged as one SystemC module you
+can put into your own platform:
+
+```cpp
+cycle6::cycle6_cva6<core_config, axi_config> core("core");
+```
+
+The core talks to the outside only through matchlib's `axi::axi4<axi_config>`
+manager port (`axi_rd` and `axi_wr`). Instructions, loads, stores, atomics and
+page table reads all go over that port with real data. Memory, interconnect and
+peripherals are yours. The TLM build described above is not changed and still
+gives the numbers in this README.
+
+**One port for both caches.** The I$ and the D$ share the same AXI port, like in
+CVA6. Matchlib's `AxiArbiter` merges their reads inside the core. All
+transactions use AXI ID 0, so answers come back in order.
+
+### What you can configure
+
+| Setting | Unit | Where | Range |
+|---|---|---|---|
+| AXI data width | bits | `dataWidth` in your `axi_config` | any power of two from 64. Tested: 64, 128, 256, 1024, 2048 |
+| Cache line size | bits | `-DVP_ICACHE_LINE_BITS`, `-DVP_DCACHE_LINE_BITS` | 128 to 2048 bits (16 to 256 bytes), power of two |
+| Cache size | bytes | `-DVP_ICACHE_SIZE_BYTES`, `-DVP_DCACHE_SIZE_BYTES` | power of two. The I$ has 4 ways and the D$ has 8, so sets = size / (ways x line) |
+| Cacheable range, reset PC, reset SP | address | `core_config` | any |
+
+Cache size and line size are set when you build the core, not at run time. The
+`core_config` has fields with the same units (`icache_line_bits`,
+`icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes`) and has to repeat
+the same numbers, so a mismatch does not compile. The older options with line
+size in bytes and the number of sets (`-DVP_DCACHE_LINE_BYTES`, `-DVP_DCACHE_SETS`
+and the I$ versions) still work. Cache ways, the ISA (RV64IMAFDC) and the
+pipeline timing rules are fixed.
+
+Example, a 256 KB D$ with 2048-bit lines and a 1024-bit bus:
+
+```sh
+cmake -S . -B build_axiport -DTIMING_MODEL=CYCLE6_AXIPORT -DAXIPORT_DATA_WIDTH=1024 \
+      -DVP_ICACHE_LINE_BITS=2048 -DVP_ICACHE_SIZE_BYTES=16384 \
+      -DVP_DCACHE_LINE_BITS=2048 -DVP_DCACHE_SIZE_BYTES=262144 -DCMAKE_BUILD_TYPE=Release
+cmake --build build_axiport --target RISCV_VP_AXIPORT -j
+build_axiport/RISCV_VP_AXIPORT -f tests/hex/int_alu_bench.hex --latency 1
+```
+
+`tools/axiport/axiport_tb.cpp` is the example platform (`RISCV_VP_AXIPORT`). It
+has an AXI memory, and `--splitter` puts matchlib's `AxiSplitter` in front of it.
+
+To use the core in your own CMake project, set `TIMING_MODEL` to `CYCLE6_AXIPORT`,
+call `add_subdirectory` on this repo and link `riscv_vp_core`. You need to clone
+with `--recursive` (SystemC 3.0.2 and spdlog are submodules). The steps are in
+[`docs/AXI_PORT.md`](docs/AXI_PORT.md).
+
+### What was checked
+
+- All 109 workloads of the audit give the same results as the TLM build. Of the
+  244 riscv-tests, every one that passes on the TLM build also passes here.
+- AXI 64/128/256 bits x cache line 128/512/1024 bits x D$ 32/256 KB: 18
+  configurations, all correct, and the cycle counts match the TLM build with the
+  same settings.
+- The largest case, 1024-bit AXI with 2048-bit lines (D$ 32 KB and 256 KB), matches
+  the TLM build. At 2048-bit AXI the results are correct, but the TLM build has
+  no 2048-bit variant to compare cycles with.
+- The core was also built from a separate project with the `axi4` config of the
+  integration request, using matchlib's own testbench `Subordinate` as memory.
+
+### Not covered
+
+- Timing inside your interconnect is not compared with the CVA6 RTL.
+- Linux has not been booted in this build.
+- Atomics are a read and a write, not AXI atomic transactions. AXI error
+  responses give a warning, not an exception.
+- ISA, cache ways and the timing model cannot be changed yet.
+
+Usage, requirements, how it works and the full results are in
+[`docs/AXI_PORT.md`](docs/AXI_PORT.md).
+
 ## Comparison with Real CVA6
 
 | Metric | This VP | Real CVA6 |
@@ -688,10 +767,13 @@ cycle6-cva6/
 │   ├── UART.h                # 16550 UART peripheral
 │   ├── TLB.h                 # TLB entry and flush logic
 │   ├── VPTop.h                # SoC composition
-│   └── axi/
-│       ├── AxiContentionTop.h    # Matchlib-free interface (PIMPL) — the CPU never sees matchlib
-│       ├── AxiRefillMaster.h     # Per-source (I$/D$) AXI manager, 2-beat burst reads
-│       └── MinimalAxiMemSlave.h  # Array-backed AXI subordinate, configurable latency
+│   ├── axi/
+│   │   ├── AxiContentionTop.h    # Matchlib-free interface (PIMPL) — the CPU never sees matchlib
+│   │   ├── AxiRefillMaster.h     # Per-source (I$/D$) AXI manager, 2-beat burst reads
+│   │   ├── MinimalAxiMemSlave.h  # Array-backed AXI subordinate, configurable latency
+│   │   └── AxiPortIf.h           # What the pipeline needs from its AXI port (CYCLE6_AXIPORT)
+│   └── axiport/
+│       └── cycle6_cva6.h         # The standalone core with a matchlib AXI4 port (CYCLE6_AXIPORT)
 ├── third_party/
 │   └── matchlib_kit/          # Vendored matchlib (Stuart-Swan Accellera kit), CYCLE6_AXI only
 ├── tools/
@@ -700,8 +782,9 @@ cycle6-cva6/
 │   │                            #   ways, line-width, and policy-vs-Belady's-OPT sweeps
 │   ├── axi_burst_stress/       # Standalone AXI bulk-transfer throughput tool (bypasses CPU/cache
 │   │                            #   entirely), block-size × AXI-width sweep
-│   └── axi_external_demo/      # Proves the internal AXI master can drive a genuine external
-│                                #   port at any width, real D$ + real captured trace
+│   ├── axi_external_demo/      # Proves the internal AXI master can drive a genuine external
+│   │                            #   port at any width, real D$ + real captured trace
+│   └── axiport/                # Example platform for the standalone core (RISCV_VP_AXIPORT)
 ├── boot/
 │   ├── fw_jump.bin           # OpenSBI M-mode firmware
 │   ├── vp.dtb                # Device tree blob for this VP
@@ -711,6 +794,7 @@ cycle6-cva6/
 ├── tests/                     # Same-ELF VP/RTL benchmarks, see tests/README.md
 │   └── hex/                   # Committed Intel-HEX images of the benchmarks (31 tracked)
 ├── docs/
+│   ├── AXI_PORT.md             # The standalone core with an AXI4 port: usage, config, results
 │   ├── BUGS.md                 # Primary, current bug/calibration log — start here
 │   ├── EXPLORATION.md          # Linux boot with other D$ line sizes, bus widths, capacities (frozen model)
 │   ├── BUGS_AND_ISSUES.md      # Earlier bug log (pre-dates the calibration work in BUGS.md)

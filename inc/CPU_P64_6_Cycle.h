@@ -37,7 +37,10 @@
 #include "Cache.h"
 #include "CSR_File.h"
 #include "MMU.h"
-#ifdef ENABLE_AXI_CONTENTION
+#if defined(ENABLE_AXI_PORT)
+#include "axi/AxiPortIf.h"
+#include <vector>
+#elif defined(ENABLE_AXI_CONTENTION)
 #include "axi/AxiContentionTop.h"
 #include "axi/AxiConfigSelect.h"
 #endif
@@ -56,6 +59,20 @@ public:
     ~CPURV64P6_Cycle() override;
 
     void set_clock(sc_core::sc_clock* c) override;
+
+#ifdef ENABLE_AXI_PORT
+    // AXI port build: hand the CPU its AXI port, the clock and the cacheable
+    // address range. Call it before sc_start().
+    void attach_axi_port(riscv_axi::AxiPortIf* port, sc_core::sc_in<bool>* clk_port,
+                         sc_core::sc_time period, uint64_t cacheable_base,
+                         uint64_t cacheable_size);
+    // Make [base, base+size) uncached inside the cacheable region, for
+    // example a tohost mailbox that something else writes too.
+    void set_uncached_window(uint64_t base, uint64_t size) {
+      uncached_win_base = base;
+      uncached_win_size = size;
+    }
+#endif
     bool CPU_step() override { return false; }
     bool cpu_process_IRQ() override;
     void call_interrupt(tlm::tlm_generic_payload& m_trans, sc_core::sc_time& delay) override;
@@ -319,6 +336,11 @@ private:
         uint64_t result{0};
         int      trans_id{-1};
         uint8_t  rd{0};
+        // AXI port build: a missed load takes its value from the refilled
+        // line. Other builds do not use these.
+        bool     axi_line_load{false};
+        uint64_t addr{0};
+        uint8_t  ld_funct3{0};
     };
     FunctionalUnitState mul_fu;        // 2-cycle multiplier
     FunctionalUnitState div_fu;        // serial divider, operand-dependent latency
@@ -422,16 +444,111 @@ private:
     // I$ 16 KB 4-way, D$ 32 KB 8-way. D$ sets and line size can be overridden
     // at build time, e.g. -DVP_DCACHE_LINE_BYTES=128 -DVP_DCACHE_SETS=32
     // keeps 32 KB.
-#ifndef VP_DCACHE_SETS
-#define VP_DCACHE_SETS 256
+    // The size can also be given directly: -DVP_DCACHE_LINE_BITS=2048 sets the
+    // line in bits and -DVP_DCACHE_SIZE_BYTES=32768 sets the cache size in
+    // bytes (the sets follow from the ways and the line). The I$ has the same
+    // options with ICACHE. Give either form, not conflicting values.
+#if defined(VP_DCACHE_LINE_BITS)
+#  if (VP_DCACHE_LINE_BITS) % 8 != 0
+#    error "VP_DCACHE_LINE_BITS must be a multiple of 8"
+#  endif
+#  if defined(VP_DCACHE_LINE_BYTES) && (VP_DCACHE_LINE_BYTES) * 8 != (VP_DCACHE_LINE_BITS)
+#    error "VP_DCACHE_LINE_BITS and VP_DCACHE_LINE_BYTES do not match"
+#  endif
+#  ifndef VP_DCACHE_LINE_BYTES
+#    define VP_DCACHE_LINE_BYTES ((VP_DCACHE_LINE_BITS) / 8)
+#  endif
 #endif
 #ifndef VP_DCACHE_LINE_BYTES
 #define VP_DCACHE_LINE_BYTES 16
 #endif
-    Cache<256, 4, 16> icache;
+#if defined(VP_DCACHE_SIZE_BYTES)
+#  if (VP_DCACHE_SIZE_BYTES) % (8 * (VP_DCACHE_LINE_BYTES)) != 0
+#    error "VP_DCACHE_SIZE_BYTES must be a multiple of 8 ways times the line size"
+#  endif
+#  ifndef VP_DCACHE_SETS
+#    define VP_DCACHE_SETS ((VP_DCACHE_SIZE_BYTES) / (8 * (VP_DCACHE_LINE_BYTES)))
+#  elif (VP_DCACHE_SETS) * 8 * (VP_DCACHE_LINE_BYTES) != (VP_DCACHE_SIZE_BYTES)
+#    error "VP_DCACHE_SIZE_BYTES does not match VP_DCACHE_SETS"
+#  endif
+#endif
+#ifndef VP_DCACHE_SETS
+#define VP_DCACHE_SETS 256
+#endif
+#if defined(VP_ICACHE_LINE_BITS)
+#  if (VP_ICACHE_LINE_BITS) % 8 != 0
+#    error "VP_ICACHE_LINE_BITS must be a multiple of 8"
+#  endif
+#  if defined(VP_ICACHE_LINE_BYTES) && (VP_ICACHE_LINE_BYTES) * 8 != (VP_ICACHE_LINE_BITS)
+#    error "VP_ICACHE_LINE_BITS and VP_ICACHE_LINE_BYTES do not match"
+#  endif
+#  ifndef VP_ICACHE_LINE_BYTES
+#    define VP_ICACHE_LINE_BYTES ((VP_ICACHE_LINE_BITS) / 8)
+#  endif
+#endif
+#ifndef VP_ICACHE_LINE_BYTES
+#define VP_ICACHE_LINE_BYTES 16
+#endif
+#if defined(VP_ICACHE_SIZE_BYTES)
+#  if (VP_ICACHE_SIZE_BYTES) % (4 * (VP_ICACHE_LINE_BYTES)) != 0
+#    error "VP_ICACHE_SIZE_BYTES must be a multiple of 4 ways times the line size"
+#  endif
+#  ifndef VP_ICACHE_SETS
+#    define VP_ICACHE_SETS ((VP_ICACHE_SIZE_BYTES) / (4 * (VP_ICACHE_LINE_BYTES)))
+#  elif (VP_ICACHE_SETS) * 4 * (VP_ICACHE_LINE_BYTES) != (VP_ICACHE_SIZE_BYTES)
+#    error "VP_ICACHE_SIZE_BYTES does not match VP_ICACHE_SETS"
+#  endif
+#endif
+#ifndef VP_ICACHE_SETS
+#define VP_ICACHE_SETS 256
+#endif
+    static_assert(((VP_ICACHE_SETS) & ((VP_ICACHE_SETS) - 1)) == 0 && ((VP_DCACHE_SETS) & ((VP_DCACHE_SETS) - 1)) == 0 &&
+                      ((VP_ICACHE_LINE_BYTES) & ((VP_ICACHE_LINE_BYTES) - 1)) == 0 &&
+                      ((VP_DCACHE_LINE_BYTES) & ((VP_DCACHE_LINE_BYTES) - 1)) == 0,
+                  "cache sets and line size must be powers of two");
+    Cache<VP_ICACHE_SETS, 4, VP_ICACHE_LINE_BYTES> icache;
     Cache<VP_DCACHE_SETS, 8, VP_DCACHE_LINE_BYTES> dcache;
+public:
+    // Geometry this build was compiled with. The cycle6_cva6 config checks it.
+    static constexpr unsigned ICACHE_SETS = VP_ICACHE_SETS, ICACHE_WAYS = 4, ICACHE_LINE_BYTES = VP_ICACHE_LINE_BYTES;
+    static constexpr unsigned DCACHE_SETS = VP_DCACHE_SETS, DCACHE_WAYS = 8, DCACHE_LINE_BYTES = VP_DCACHE_LINE_BYTES;
+private:
 
-#ifdef ENABLE_AXI_CONTENTION
+#if defined(ENABLE_AXI_PORT)
+    // AXI port build: the port from the cycle6_cva6 wrapper. All data goes
+    // over it and the caches keep their data.
+    riscv_axi::AxiPortIf* axi_top{nullptr};
+    bool icache_axi_pending{false}; // I$ refill in flight
+    uint64_t icache_refill_va{0};   // line (virtual) the I$ refill is for
+    int  axi_slave_latency{0};      // unused here, kept for shared code
+    sc_core::sc_in<bool>* clk_port{nullptr};
+    uint64_t cacheable_base{0x80000000ULL};
+    uint64_t cacheable_size{0x20000000ULL};
+    // Stores to a line that is still being refilled. They are applied when
+    // the refill arrives.
+    struct LinePatch { uint64_t addr; uint64_t value; int size; };
+    std::vector<LinePatch> dline_patches;
+    uint64_t axi_blocking_cycles{0}; // cycles the whole pipeline waited on AUX
+    // Counters for the accesses the pipeline waits on. Statistics only.
+    uint64_t axi_blk_uncached{0};   // reads outside the cacheable region
+    uint64_t axi_blk_cached{0};     // cacheable reads whose line was not in the D$
+    uint64_t axi_blk_linefill{0};   // FP-load line refills
+    uint64_t axi_blk_wq_full{0};    // cycles waiting for room in the write queue
+    uint64_t axi_last_uncached{0};  // address of the last uncached read
+    uint64_t uncached_win_base{0}, uncached_win_size{0}; // hole in the cacheable region
+    bool is_cacheable(uint64_t pa) const {
+      return pa >= cacheable_base && pa - cacheable_base < cacheable_size &&
+             !(pa >= uncached_win_base && pa - uncached_win_base < uncached_win_size);
+    }
+    void wait_posedge();
+    void axi_wait_cycle();
+    uint64_t axi_mem_read(uint64_t addr, int size);
+    void axi_mem_write(uint64_t addr, uint64_t value, int size);
+    uint64_t axi_blocking_read(uint64_t addr, int size);
+    void axi_blocking_line_fill(uint64_t addr);
+    bool axi_dcache_fill_from_port();   // returns true if the D$ line was installed
+    static uint64_t extract_load(const uint8_t* line, uint64_t off, uint8_t funct3);
+#elif defined(ENABLE_AXI_CONTENTION)
     // matchlib AXI arbiter shared by I$ and D$ refills (CYCLE6_AXI builds).
     // Built in set_clock() because it needs the clock. Timing only; the data
     // still goes over TLM.

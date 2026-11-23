@@ -9,6 +9,12 @@ uint64_t global_cpu_cycle = 0;
 
 namespace riscv_tlm {
 
+#if defined(ENABLE_AXI_PORT)
+using AxiM = riscv_axi::AxiPortIf;
+#elif defined(ENABLE_AXI_CONTENTION)
+using AxiM = riscv_axi::AxiContentionTop;
+#endif
+
 static inline int clz64(uint64_t val) {
   if (val == 0) return 64;
   int n = 0;
@@ -43,7 +49,20 @@ CPURV64P6_Cycle::CPURV64P6_Cycle(sc_core::sc_module_name const &name,
     : CPU(name, debug) {
 
   register_bank = new Registers<BaseType>();
+#ifdef ENABLE_AXI_PORT
+  // AXI port build: all data accesses use these two functions. They read
+  // from the D$ data when they can, otherwise over AXI.
+  {
+    auto *cbm = new CallbackMemoryInterface();
+    cbm->read_cb = [this](uint64_t a, int sz) { return axi_mem_read(a, sz); };
+    cbm->write_cb = [this](uint64_t a, uint64_t v, int sz) { axi_mem_write(a, v, sz); };
+    mem_intf = cbm;
+  }
+  icache.enable_data();
+  dcache.enable_data();
+#else
   mem_intf = new MemoryInterface();
+#endif
 
   register_bank->setPC(PC);
   // Initialize Stack Pointer (SP) to the top of memory (minus 8 bytes for
@@ -128,6 +147,13 @@ CPURV64P6_Cycle::CPURV64P6_Cycle(sc_core::sc_module_name const &name,
     dcache_miss_slots_active = n;
     logger->info("VP_DCACHE_SLOTS={}: D$ outstanding-miss slots overridden (non-RTL-accurate unless ={})", n, DCACHE_MISS_SLOTS_DEFAULT);
   }
+#ifdef ENABLE_AXI_PORT
+  // There is one D$ refill channel, so only one miss can be outstanding.
+  if (dcache_miss_slots_active != 1) {
+    logger->warn("VP_DCACHE_SLOTS ignored in the AXI-port build (one D$ refill at a time)");
+    dcache_miss_slots_active = 1;
+  }
+#endif
 
   // Address traces for tools/cache_sweep/ (see trace_dcache_access()).
   if (const char *trace_path = std::getenv("VP_DCACHE_TRACE")) {
@@ -170,7 +196,7 @@ void CPURV64P6_Cycle::set_clock(sc_core::sc_clock *c) {
   clk = c;
   if (clk)
     clock_period = clk->period();
-#ifdef ENABLE_AXI_CONTENTION
+#if defined(ENABLE_AXI_CONTENTION) && !defined(ENABLE_AXI_PORT)
   // The AXI model needs the clock, so it is built here rather than in the
   // constructor (still before sc_start).
   if (clk && !axi_top) {
@@ -229,6 +255,12 @@ void CPURV64P6_Cycle::cycle_thread() {
       } else {
         wfi_stall = false;
       }
+#ifdef ENABLE_AXI_PORT
+      wait_posedge();
+    } else {
+      wait_posedge();
+    }
+#else
       if (clk)
         sc_core::wait(clk->posedge_event());
       else
@@ -241,6 +273,7 @@ void CPURV64P6_Cycle::cycle_thread() {
         sc_core::wait(clock_period);
       }
     }
+#endif
 
     commit_count_this_cycle = 0;
     committed_pc_this_cycle = 0;
@@ -563,7 +596,7 @@ void CPURV64P6_Cycle::Fetch_stage() {
 #ifdef ENABLE_AXI_CONTENTION
     // Drop an in-flight I$ refill; its result is thrown away.
     if (icache_axi_pending) {
-      axi_top->ack(riscv_axi::AxiContentionTop::ICACHE);
+      axi_top->ack(AxiM::ICACHE);
       icache_axi_pending = false;
     }
 #endif
@@ -594,8 +627,13 @@ void CPURV64P6_Cycle::Fetch_stage() {
   // AXI mode: an in-flight I$ refill completes when the arbiter+slave return
   // the read. Poll done(); on completion, ack and fall through to re-fetch.
   if (icache_axi_pending) {
-    if (axi_top->done(riscv_axi::AxiContentionTop::ICACHE)) {
-      axi_top->ack(riscv_axi::AxiContentionTop::ICACHE);
+    if (axi_top->done(AxiM::ICACHE)) {
+#ifdef ENABLE_AXI_PORT
+      if (axi_top->error(AxiM::ICACHE))
+        logger->warn("AXI error response on I$ refill of {:#x}", axi_top->line_addr(AxiM::ICACHE));
+      icache.fill(icache_refill_va, axi_top->line(AxiM::ICACHE));
+#endif
+      axi_top->ack(AxiM::ICACHE);
       icache_axi_pending = false;
       // fall through: cache line now warm, re-fetch this cycle
     } else {
@@ -671,6 +709,61 @@ void CPURV64P6_Cycle::Fetch_stage() {
     }
   }
 
+#ifdef ENABLE_AXI_PORT
+  {
+    // Instructions come from the I$ data. A missing line is refilled over
+    // AXI. A 32-bit instruction at the end of a line also needs the next line.
+    auto start_refill = [&](uint64_t va, uint64_t pa) {
+      axi_top->request(AxiM::ICACHE, pa);
+      icache_axi_pending = true;
+      icache_refill_va = va;
+      stats.icache_miss_cycles++;
+      stall_pcgen = true;
+      fetch_id_next.valid = false;
+    };
+    trace_icache_access(current_pc);
+    bool ihit = icache.access(current_pc); // I$ indexed by VA (VIPT)
+    if (!ihit) stats.icache_misses++;
+    const uint8_t *l0 = ihit ? icache.line_data(current_pc) : nullptr;
+    if (!l0) { start_refill(current_pc, fetch_pa); return; }
+    constexpr uint64_t ILB = CPURV64P6_Cycle::ICACHE_LINE_BYTES;
+    const uint64_t off = current_pc & (ILB - 1);
+    uint32_t lo = l0[off] | (static_cast<uint32_t>(l0[off + 1]) << 8);
+    uint32_t hi = 0;
+    if ((lo & 3) == 3) {
+      if (off + 4 <= ILB) {
+        hi = l0[off + 2] | (static_cast<uint32_t>(l0[off + 3]) << 8);
+      } else {
+        const uint64_t nva = current_pc + 2;
+        uint64_t npa = fetch_pa + 2;
+        if ((nva & 0xFFF) == 0) { // the second half is on the next page
+          auto tr2 = mmu->translate(nva, csr, MMU::FETCH);
+          if (tr2.fault) {
+            if (!fetch_fault_nonspeculative()) {
+              stall_pcgen = true;
+              fetch_id_next.valid = false;
+              return;
+            }
+            uint64_t tvec = csr.take_exception(tr2.fault_cause, current_pc, nva);
+            pc_redirect_target = tvec;
+            pc_redirect_valid = true;
+            flush_pipeline = true;
+            trap_pending = true;
+            fetch_id_next.valid = false;
+            return;
+          }
+          npa = tr2.paddr;
+        }
+        bool h2 = icache.access(nva);
+        if (!h2) stats.icache_misses++;
+        const uint8_t *l1 = h2 ? icache.line_data(nva) : nullptr;
+        if (!l1) { start_refill(nva, npa); return; }
+        hi = l1[0] | (static_cast<uint32_t>(l1[1]) << 8);
+      }
+    }
+    instr = lo | (hi << 16);
+  }
+#else
   if (!fetch_instruction(fetch_pa, instr)) {
     fetch_id_next.valid = false;
     fetch_id_next.is_compressed = false;
@@ -684,7 +777,7 @@ void CPURV64P6_Cycle::Fetch_stage() {
 #ifdef ENABLE_AXI_CONTENTION
     // Post the refill through the shared AXI port; latency (incl. contention
     // behind a D$ miss) emerges from the arbiter + slave, not a flat counter.
-    axi_top->request(riscv_axi::AxiContentionTop::ICACHE, fetch_pa);
+    axi_top->request(AxiM::ICACHE, fetch_pa);
     icache_axi_pending = true;
 #else
     icache_miss_remaining = icache_miss_penalty - 1;
@@ -694,6 +787,7 @@ void CPURV64P6_Cycle::Fetch_stage() {
     fetch_id_next.valid = false;
     return;
   }
+#endif
 
   // --- I$ hit: deliver instruction to ID stage ---
   bool is_c = (instr & 0x3) != 0x3;
@@ -1837,7 +1931,7 @@ void CPURV64P6_Cycle::Issue_stage() {
     store_buffer.flush_speculative();
     for (int i = 0; i < dcache_miss_slots_active; i++) {
 #ifdef ENABLE_AXI_CONTENTION
-      if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(riscv_axi::AxiContentionTop::DCACHE);
+      if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(AxiM::DCACHE);
 #endif
       dcache_miss_fu[i].busy = false;
     }
@@ -1927,18 +2021,42 @@ void CPURV64P6_Cycle::EX_stage() {
     }
     // AXI mode: the D$ refill completes when the arbiter+slave return the read
     // (may be delayed behind an I$ miss holding the shared port = contention).
-    if (axi_top->done(riscv_axi::AxiContentionTop::DCACHE)) {
-      axi_top->ack(riscv_axi::AxiContentionTop::DCACHE);
+    if (axi_top->done(AxiM::DCACHE)) {
+#ifdef ENABLE_AXI_PORT
+      // Put the refilled line in the cache, add the stores that were written
+      // meanwhile, and take the load value from it.
+      uint64_t axi_result = dmf.result;
+      {
+        const uint64_t la = axi_top->line_addr(AxiM::DCACHE);
+        constexpr uint64_t DLB = CPURV64P6_Cycle::DCACHE_LINE_BYTES;
+        uint8_t buf[DLB];
+        std::memcpy(buf, axi_top->line(AxiM::DCACHE), DLB);
+        if (axi_top->error(AxiM::DCACHE))
+          logger->warn("AXI error response on D$ refill of {:#x}", la);
+        for (const auto &pt : dline_patches)
+          if (Cache<1, 1, DLB>::line_base(pt.addr) == la)
+            for (int i = 0; i < pt.size; i++)
+              buf[(pt.addr - la) + i] = static_cast<uint8_t>(pt.value >> (8 * i));
+        dline_patches.clear();
+        dcache.fill(la, buf);
+        if (dmf.axi_line_load)
+          axi_result = extract_load(buf, dmf.addr - la, dmf.ld_funct3);
+        dmf.axi_line_load = false;
+      }
+      axi_top->ack(AxiM::DCACHE);
+#else
+      axi_top->ack(AxiM::DCACHE);
       // The load value is echoed through the AXI channel; check it matches
       // what was read over TLM. Not an assert(), because Release builds
       // define NDEBUG.
-      uint64_t axi_result = axi_top->data(riscv_axi::AxiContentionTop::DCACHE);
+      uint64_t axi_result = axi_top->data(AxiM::DCACHE);
       if (axi_result != dmf.result) {
         logger->error("AXI channel data mismatch: got {:#x}, expected {:#x} "
                       "(direct mem_intf/fpu fetch) -- data path bug",
                       axi_result, dmf.result);
         std::abort();
       }
+#endif
       if (dmiss_extra > 0) {
         // Line is back: the miss slot frees now (next miss can go out), but the
         // load result is usable only after the fill tail.
@@ -2038,6 +2156,12 @@ void CPURV64P6_Cycle::EX_stage() {
     return !scoreboard.is_empty() &&
            scoreboard.get_head_index() != issue_ex_reg.rob_index;
   };
+
+#ifdef ENABLE_AXI_PORT
+  // FENCE.I: throw away the I$, it holds real data now.
+  if (issue_ex_reg.opcode == 0x0F && issue_ex_reg.funct3 == 1)
+    icache.flush();
+#endif
 
   // 1. Execute ALU Operations
   switch (issue_ex_reg.opcode) {
@@ -2423,6 +2547,13 @@ void CPURV64P6_Cycle::EX_stage() {
         multi_cycle_dispatched = true;
         goto ex_done;
       }
+#ifdef ENABLE_AXI_PORT
+      // The page table walk has already read over AXI and waited, so no
+      // extra walk time is added here.
+      if (tr.stall_cycles > 0)
+        stats.dtlb_miss_cycles += static_cast<uint64_t>(tr.stall_cycles);
+      addr = tr.paddr;
+#else
       if (tr.stall_cycles > 0) {
         // DTLB miss: add PTW latency to effective load latency.
         stats.dtlb_miss_cycles += static_cast<uint64_t>(tr.stall_cycles);
@@ -2433,7 +2564,7 @@ void CPURV64P6_Cycle::EX_stage() {
         auto &dmf = dcache_miss_fu[cur_dcache_slot];
         dmf.busy = true;
 #ifdef ENABLE_AXI_CONTENTION
-        axi_top->request(riscv_axi::AxiContentionTop::DCACHE, tr.paddr);
+        axi_top->request(AxiM::DCACHE, tr.paddr);
 #else
         dmf.remaining = tr.stall_cycles + dcache_miss_penalty - 1;
 #endif
@@ -2447,6 +2578,7 @@ void CPURV64P6_Cycle::EX_stage() {
       } else {
         addr = tr.paddr;
       }
+#endif
     }
     int load_size = 0;
     switch (issue_ex_reg.funct3) {
@@ -2538,6 +2670,57 @@ void CPURV64P6_Cycle::EX_stage() {
       }
       multi_cycle_dispatched = true;
     } else {
+#ifdef ENABLE_AXI_PORT
+      // No store forwarding. An uncached address is read over AXI and the
+      // pipeline waits. A cached one hits the D$, or starts a refill and the
+      // load gets its value when the line arrives (see the tick in EX_stage).
+      if (!is_cacheable(addr)) {
+        uint64_t raw = axi_mem_read(addr, load_size);
+        uint8_t b[8];
+        for (int i = 0; i < 8; i++) b[i] = static_cast<uint8_t>(raw >> (8 * i));
+        uint64_t v = extract_load(b, 0, issue_ex_reg.funct3);
+        if (int ls = load_hit_free_slot(); ls >= 0) {
+          auto &lf = load_hit_pipe[ls];
+          lf.busy = true;
+          lf.remaining = load_hit_penalty;
+          lf.result = v;
+          lf.trans_id = issue_ex_reg.rob_index;
+          lf.rd = issue_ex_reg.rd;
+        }
+        multi_cycle_dispatched = true;
+      } else {
+        trace_dcache_access(addr);
+        bool dhit = dcache.access(addr);
+        const uint8_t *dl = dhit ? dcache.line_data(addr) : nullptr;
+        if (dl) {
+          uint64_t v = extract_load(dl, addr & (DCACHE_LINE_BYTES - 1), issue_ex_reg.funct3);
+          if (int ls = load_hit_free_slot(); ls >= 0) {
+            auto &lf = load_hit_pipe[ls];
+            lf.busy = true;
+            lf.remaining = load_hit_penalty;
+            lf.result = v;
+            lf.trans_id = issue_ex_reg.rob_index;
+            lf.rd = issue_ex_reg.rd;
+          }
+          multi_cycle_dispatched = true;
+        } else {
+          stats.dcache_misses++;
+          cur_dcache_slot = dcache_miss_free_slot();
+          if (cur_dcache_slot < 0) cur_dcache_slot = 0; // defensive fallback
+          auto &dmf = dcache_miss_fu[cur_dcache_slot];
+          dmf.busy = true;
+          dline_patches.clear(); // earlier writes are ordered before this refill
+          axi_top->request(AxiM::DCACHE, addr);
+          dmf.result = 0;
+          dmf.axi_line_load = true;
+          dmf.addr = addr;
+          dmf.ld_funct3 = issue_ex_reg.funct3;
+          dmf.trans_id = issue_ex_reg.rob_index;
+          dmf.rd = issue_ex_reg.rd;
+          multi_cycle_dispatched = true;
+        }
+      }
+#else
       // FwdResult::MISS, no overlapping stores in the buffer; safe to read
       // memory.
       uint64_t mem_result = 0;
@@ -2576,7 +2759,7 @@ void CPURV64P6_Cycle::EX_stage() {
         int slot = cur_dcache_slot >= 0 ? cur_dcache_slot : 0;
         dcache_miss_fu[slot].result = mem_result;
 #ifdef ENABLE_AXI_CONTENTION
-        axi_top->set_pending_wdata(riscv_axi::AxiContentionTop::DCACHE, mem_result);
+        axi_top->set_pending_wdata(AxiM::DCACHE, mem_result);
 #endif
       } else {
         // D$ timing check: hit -> result available this cycle; miss -> defer via
@@ -2591,7 +2774,7 @@ void CPURV64P6_Cycle::EX_stage() {
 #ifdef ENABLE_AXI_CONTENTION
           // mem_result is already known here (computed above) -- pass it so
           // axi_top->data() returns the CPU's real value, not a placeholder.
-          axi_top->request(riscv_axi::AxiContentionTop::DCACHE, addr, false, mem_result);
+          axi_top->request(AxiM::DCACHE, addr, false, mem_result);
 #else
           dmf.remaining = dcache_miss_penalty - 1;
 #endif
@@ -2612,6 +2795,7 @@ void CPURV64P6_Cycle::EX_stage() {
           multi_cycle_dispatched = true;
         }
       }
+#endif
     }
   } else if (issue_ex_reg.opcode ==
              0x23) { // Store -> translate VA then add to speculative queue
@@ -3021,7 +3205,7 @@ void CPURV64P6_Cycle::EX_stage() {
         bool was_busy = dcache_miss_fu[i].busy;
         cancel_if_flushed(dcache_miss_fu[i]);
         if (was_busy && !dcache_miss_fu[i].busy)
-          axi_top->ack(riscv_axi::AxiContentionTop::DCACHE);
+          axi_top->ack(AxiM::DCACHE);
 #else
         cancel_if_flushed(dcache_miss_fu[i]);
 #endif
@@ -3126,6 +3310,9 @@ void CPURV64P6_Cycle::EX_stage() {
           pc_redirect_valid = true;
           flush_pipeline = true;
           mmu->flush_all(); // satp may have changed
+#ifdef ENABLE_AXI_PORT
+          icache.flush(); // the I$ is VA-tagged: drop lines of the old space
+#endif
           load_reservation_valid = false;
           pending_priv_switch = true;
           pending_priv_switch_epc = ret_pc;
@@ -3180,6 +3367,9 @@ void CPURV64P6_Cycle::EX_stage() {
           bool rs2_zero = (static_cast<uint8_t>((raw >> 20) & 0x1F) == 0);
           mmu->sfence_vma(issue_ex_reg.rs1_val, issue_ex_reg.rs2_val, rs1_zero,
                           rs2_zero);
+#ifdef ENABLE_AXI_PORT
+          icache.flush();
+#endif
           flush_pipeline = true; // Redirect to PC+4 to drain pipeline
           pc_redirect_target = issue_ex_reg.pc + 4;
           pc_redirect_valid = true;
@@ -3232,6 +3422,9 @@ void CPURV64P6_Cycle::EX_stage() {
         // hang).
         if (csr_addr == CSR::SATP) {
           mmu->flush_all();
+#ifdef ENABLE_AXI_PORT
+          icache.flush();
+#endif
           // Redirect to PC+4 through the new translation mode.
           flush_pipeline = true;
           pc_redirect_target =
@@ -3324,12 +3517,27 @@ void CPURV64P6_Cycle::EX_stage() {
         goto ex_done;
       }
       // FP loads go through the same L1 D$ as integer loads (CVA6 has one LSU).
+#ifdef ENABLE_AXI_PORT
+      // FP load: the line is refilled before execute() reads it. The pipeline
+      // waits for this, so the timing is only approximate.
+      if (is_cacheable(pa)) {
+        trace_dcache_access(pa);
+        bool dhit = dcache.access(pa);
+        if (!dhit) stats.dcache_misses++;
+        if (!dcache.line_data(pa)) {
+          axi_blocking_line_fill(pa);
+          fp_load_dcache_miss = true; // completion gets the fill tail below
+        }
+      }
+      (void)fp_load_pa;
+#else
       trace_dcache_access(pa);
       if (!dcache.access(pa)) {
         stats.dcache_misses++;
         fp_load_dcache_miss = true;
         fp_load_pa = pa;
       }
+#endif
     } else if (issue_ex_reg.opcode == 0x27) { // Store-FP
       uint64_t vaddr = issue_ex_reg.rs1_val + issue_ex_reg.imm;
       bool misaligned = false;
@@ -3460,6 +3668,23 @@ void CPURV64P6_Cycle::EX_stage() {
       scoreboard[issue_ex_reg.rob_index].is_store = false;
     }
 
+#ifdef ENABLE_AXI_PORT
+    if (fp_load_dcache_miss) {
+      // The refill is done already. The result is ready after the same fill
+      // tail as an integer load miss.
+      int t = 0;
+      while (t < DMISS_TAIL_SLOTS && dmiss_tail[t].busy) t++;
+      if (t < DMISS_TAIL_SLOTS && dmiss_extra > 0) {
+        dmiss_tail[t].busy = true;
+        dmiss_tail[t].remaining = dmiss_extra;
+        dmiss_tail[t].result = fpu_result;
+        dmiss_tail[t].trans_id = issue_ex_reg.rob_index;
+        dmiss_tail[t].rd = issue_ex_reg.rd;
+      } else {
+        scoreboard.complete(issue_ex_reg.rob_index, fpu_result, issue_ex_reg.rd);
+      }
+    } else
+#endif
     if (fp_load_dcache_miss) {
       // FP load miss: same refill timing as an integer load miss. The FP
       // register is already written by execute(); this only delays completion.
@@ -3469,7 +3694,7 @@ void CPURV64P6_Cycle::EX_stage() {
       dmf.busy = true;
 #ifdef ENABLE_AXI_CONTENTION
       // Pass the loaded value so it is echoed back through the AXI channel.
-      axi_top->request(riscv_axi::AxiContentionTop::DCACHE, fp_load_pa, false, fpu_result);
+      axi_top->request(AxiM::DCACHE, fp_load_pa, false, fpu_result);
 #else
       dmf.remaining = dcache_miss_penalty - 1;
 #endif
@@ -3543,7 +3768,7 @@ ex_done:
     store_buffer.flush_speculative();
     for (int i = 0; i < dcache_miss_slots_active; i++) {
 #ifdef ENABLE_AXI_CONTENTION
-      if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(riscv_axi::AxiContentionTop::DCACHE);
+      if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(AxiM::DCACHE);
 #endif
       dcache_miss_fu[i].busy = false;
     }
@@ -3693,7 +3918,7 @@ bool CPURV64P6_Cycle::cpu_process_IRQ() {
   store_buffer.flush_speculative();
   for (int i = 0; i < dcache_miss_slots_active; i++) {
 #ifdef ENABLE_AXI_CONTENTION
-    if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(riscv_axi::AxiContentionTop::DCACHE);
+    if (dcache_miss_fu[i].busy && dcache_miss_fu[i].trans_id != DMISS_HOLD) axi_top->ack(AxiM::DCACHE);
 #endif
     dcache_miss_fu[i].busy = false;
   }
@@ -3820,6 +4045,14 @@ void CPURV64P6_Cycle::printStats() const {
               << "%\n";
   }
   std::cout << "  Trace entries: " << pipeline_trace.size() << "\n";
+#ifdef ENABLE_AXI_PORT
+  std::cout << "  AXI port: " << axi_blocking_cycles
+            << " cycles with the pipeline waiting on blocking AXI accesses\n"
+            << "    blocking reads: " << axi_blk_uncached << " uncached (last at 0x" << std::hex
+            << axi_last_uncached << std::dec << "), " << axi_blk_cached
+            << " cacheable but line not in D$, " << axi_blk_linefill << " FP-load line fills; "
+            << axi_blk_wq_full << " cycles waiting for write-queue room\n";
+#endif
 }
 
 void CPURV64P6_Cycle::dumpPipelineTrace(const std::string &filename) const {
@@ -3855,5 +4088,124 @@ void CPURV64P6_Cycle::dumpPipelineTrace(const std::string &filename) const {
   std::cout << "  Pipeline trace written to: " << filename << " ("
             << pipeline_trace.size() << " entries)" << std::endl;
 }
+
+#ifdef ENABLE_AXI_PORT
+// AXI port build: helpers that move the memory data over AXI.
+
+void CPURV64P6_Cycle::attach_axi_port(riscv_axi::AxiPortIf *port,
+                                      sc_core::sc_in<bool> *cp,
+                                      sc_core::sc_time period,
+                                      uint64_t base, uint64_t size) {
+  axi_top = port;
+  clk_port = cp;
+  clock_period = period;
+  cacheable_base = base;
+  cacheable_size = size;
+}
+
+void CPURV64P6_Cycle::wait_posedge() {
+  if (clk_port)
+    sc_core::wait(clk_port->posedge_event());
+  else if (clk)
+    sc_core::wait(clk->posedge_event());
+  else
+    sc_core::wait(clock_period);
+}
+
+// One cycle where the whole pipeline waits for an AXI access. It is counted
+// like any other cycle.
+void CPURV64P6_Cycle::axi_wait_cycle() {
+  wait_posedge();
+  stats.cycles++;
+  axi_blocking_cycles++;
+  csr.tick_counters(0);
+}
+
+uint64_t CPURV64P6_Cycle::extract_load(const uint8_t *line, uint64_t off,
+                                       uint8_t funct3) {
+  uint64_t raw = 0;
+  const int n = (funct3 & 3) == 0 ? 1 : (funct3 & 3) == 1 ? 2 : (funct3 & 3) == 2 ? 4 : 8;
+  for (int i = 0; i < n; i++)
+    raw |= static_cast<uint64_t>(line[off + i]) << (8 * i);
+  switch (funct3) {
+  case 0x0: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
+  case 0x1: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)));
+  case 0x2: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)));
+  default:  return raw; // ld, lbu, lhu, lwu: already zero-extended by n
+  }
+}
+
+uint64_t CPURV64P6_Cycle::axi_blocking_read(uint64_t addr, int size) {
+  while (!axi_top->post_read(addr, size))
+    axi_wait_cycle();
+  do {
+    axi_wait_cycle();
+  } while (!axi_top->read_done());
+  uint64_t v = axi_top->read_value();
+  if (axi_top->read_error())
+    logger->warn("AXI error response on read of {:#x} (size {})", addr, size);
+  axi_top->read_ack();
+  return v;
+}
+
+// Refill the D$ line for addr and wait for it. The tag must be there
+// already, Cache::access() allocates it.
+void CPURV64P6_Cycle::axi_blocking_line_fill(uint64_t addr) {
+  constexpr uint64_t DLB = DCACHE_LINE_BYTES;
+  const uint64_t la = Cache<1, 1, DLB>::line_base(addr);
+  axi_blk_linefill++;
+  while (!axi_top->post_read(la, -1))
+    axi_wait_cycle();
+  do {
+    axi_wait_cycle();
+  } while (!axi_top->read_done());
+  if (axi_top->read_error())
+    logger->warn("AXI error response on D$ line read of {:#x}", la);
+  // The queue is in order, so memory has every earlier store already. The
+  // pending patches for this line are older than the data just read.
+  for (auto it = dline_patches.begin(); it != dline_patches.end();)
+    it = (Cache<1, 1, DLB>::line_base(it->addr) == la) ? dline_patches.erase(it) : it + 1;
+  dcache.fill(la, axi_top->read_line());
+  axi_top->read_ack();
+}
+
+// Reads for atomics, page table walks, FP loads, misaligned and uncached
+// loads. Use the D$ line if it is there, else one AXI read after all earlier
+// writes.
+uint64_t CPURV64P6_Cycle::axi_mem_read(uint64_t addr, int size) {
+  if (is_cacheable(addr)) {
+    if (const uint8_t *l = dcache.line_data(addr)) {
+      const uint64_t off = addr & (DCACHE_LINE_BYTES - 1);
+      if (off + size <= DCACHE_LINE_BYTES) {
+        uint64_t v = 0;
+        for (int i = 0; i < size; i++)
+          v |= static_cast<uint64_t>(l[off + i]) << (8 * i);
+        return v;
+      }
+    }
+  }
+  if (is_cacheable(addr)) {
+    axi_blk_cached++;
+  } else {
+    axi_blk_uncached++;
+    axi_last_uncached = addr;
+  }
+  return axi_blocking_read(addr, size);
+}
+
+// All writes (store buffer, FP stores, atomics, PTE updates) go to AXI. The
+// D$ is write through without allocate: a line that is there is updated, and
+// a line that is still being refilled gets the bytes when it arrives.
+void CPURV64P6_Cycle::axi_mem_write(uint64_t addr, uint64_t value, int size) {
+  if (is_cacheable(addr)) {
+    if (!dcache.patch(addr, value, size) && dcache.tag_present(addr))
+      dline_patches.push_back({addr, value, size});
+  }
+  while (!axi_top->post_write(addr, value, size)) {
+    axi_blk_wq_full++;
+    axi_wait_cycle();
+  }
+}
+#endif // ENABLE_AXI_PORT
 
 } // namespace riscv_tlm

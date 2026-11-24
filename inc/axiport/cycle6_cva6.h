@@ -32,6 +32,7 @@
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/stdout_sinks.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -41,17 +42,27 @@
 
 namespace cycle6 {
 
+// An address range, `to` is the last address in it.
+struct region {
+  uint64_t from, to;
+};
+
 // Core settings. Derive from this and change what you need.
 struct core_config_default {
   // First fetch address. The constructor argument overrides it.
   static constexpr uint64_t reset_pc = 0x80000000ULL;
-  // Cacheable range, normally the DRAM. Anything outside it is uncached and
-  // goes out as single AXI transfers, so put peripherals there.
+  // Cacheable regions, normally the DRAM. Anything outside them is uncached
+  // and goes out as single AXI transfers, so put peripherals there. Give a
+  // list like this in your own config (to is the last address):
+  //   static constexpr std::array<cycle6::region, 2> cacheable_regions = {{
+  //       {0x80000000, 0x8FFFFFFF}, {0xA0000000, 0xA0FFFFFF}}};
+  // The list is empty by default, then the one range below is used.
+  static constexpr std::array<region, 0> cacheable_regions{};
   static constexpr uint64_t cacheable_base = 0x80000000ULL;
-  static constexpr uint64_t cacheable_size = 0x20000000ULL;
+  static constexpr uint64_t cacheable_size = 0x40000000ULL; // 1 GB, as in CVA6
   // Start value of sp. Real CVA6 leaves it to crt0. The Cycle6 VP puts it at
   // the top of its RAM and this does the same. 0 leaves sp at 0.
-  static constexpr uint64_t reset_sp = cacheable_base + cacheable_size - 8;
+  static constexpr uint64_t reset_sp = 0x9FFFFFF8ULL; // top of a 512 MB memory, minus 8
   // Cache geometry is set when building the core, with the CMake options
   // VP_ICACHE_LINE_BITS, VP_ICACHE_SIZE_BYTES, VP_DCACHE_LINE_BITS and
   // VP_DCACHE_SIZE_BYTES. The default is CVA6: I$ 16 KB 4 ways, D$ 32 KB
@@ -135,8 +146,11 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     }
     cpu_ = new Core("cpu", reset_pc, CoreCfg::debug);
     cpu_->register_bank->setValue(riscv_tlm::Registers<uint64_t>::sp, CoreCfg::reset_sp);
-    cpu_->attach_axi_port(this, &clk, sc_time(10, SC_NS), CoreCfg::cacheable_base,
-                          CoreCfg::cacheable_size);
+    cpu_->attach_axi_port(this, &clk, sc_time(10, SC_NS));
+    if (CoreCfg::cacheable_regions.size() == 0)
+      cpu_->add_cacheable_region(CoreCfg::cacheable_base, CoreCfg::cacheable_base + CoreCfg::cacheable_size - 1);
+    else
+      for (const region &r : CoreCfg::cacheable_regions) cpu_->add_cacheable_region(r.from, r.to);
     cpu_->timer_irq_in(timer_irq);
     cpu_->msip_irq_in(soft_irq);
     cpu_->ext_irq_in(ext_irq);
@@ -181,7 +195,12 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
 
   // The pipeline model, for example cpu().printStats().
   Core &cpu() { return *cpu_; }
-  // Make [base, base+size) uncached inside the cacheable range, for a
+  // Change the cacheable regions before the simulation starts, for example
+  // if your platform builds its memory map at run time. The config regions
+  // stay, call clear_cacheable_regions() first to replace them.
+  void add_cacheable_region(uint64_t from, uint64_t to) { cpu_->add_cacheable_region(from, to); }
+  void clear_cacheable_regions() { cpu_->clear_cacheable_regions(); }
+  // Make [base, base+size) uncached inside the cacheable regions, for a
   // mailbox that something else writes. The caches are not coherent.
   void set_uncached_window(uint64_t base, uint64_t size) { cpu_->set_uncached_window(base, size); }
   // Cycles a refill waited for an earlier write to the same line.

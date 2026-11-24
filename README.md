@@ -515,7 +515,8 @@ transactions use AXI ID 0, so answers come back in order.
 | AXI data width | bits | `dataWidth` in your `axi_config` | any power of two from 64. Tested: 64, 128, 256, 1024, 2048 |
 | Cache line size | bits | `-DVP_ICACHE_LINE_BITS`, `-DVP_DCACHE_LINE_BITS` | 128 to 2048 bits (16 to 256 bytes), power of two |
 | Cache size | bytes | `-DVP_ICACHE_SIZE_BYTES`, `-DVP_DCACHE_SIZE_BYTES` | power of two. The I$ has 4 ways and the D$ has 8, so sets = size / (ways x line) |
-| Cacheable range, reset PC, reset SP | address | `core_config` | any |
+| Cacheable regions | address | `cacheable_regions` in `core_config`, a list of `{from, to}` (`to` is the last address), or `core.add_cacheable_region(from, to)` at run time | any number of regions, for code and data. Anything outside is uncached. Default: 1 GB at 0x8000_0000, as in CVA6 |
+| Reset PC, reset SP | address | `core_config` | any |
 
 Cache size and line size are set when you build the core, not at run time. The
 `core_config` has fields with the same units (`icache_line_bits`,

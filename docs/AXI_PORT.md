@@ -105,8 +105,9 @@ struct my_axi_config { enum { dataWidth = 128, addrWidth = 32, idWidth = 4, /* .
 
 struct my_core_config : cycle6::core_config_default {
   static constexpr uint64_t reset_pc       = 0x80000000;
-  static constexpr uint64_t cacheable_base = 0x80000000;  // your DRAM
-  static constexpr uint64_t cacheable_size = 0x20000000;
+  // regions that may be cached, `to` is the last address of a region
+  static constexpr std::array<cycle6::region, 2> cacheable_regions = {{
+      {0x80000000, 0x8FFFFFFF}, {0xA0000000, 0xA0FFFFFF}}};
 };
 
 SC_MODULE(MySoC) {
@@ -160,8 +161,9 @@ core.set_uncached_window(0x80001000, 0x1000);
 | Field | Default | |
 |---|---|---|
 | `reset_pc` | 0x8000_0000 | first fetch address (the constructor can override it) |
-| `reset_sp` | top of the cacheable region - 8 | initial `sp`, as in the Cycle6 VP; crt0 normally sets its own |
-| `cacheable_base`, `cacheable_size` | 0x8000_0000, 512 MB | cached region; everything else is uncached (one AXI transfer per access): put peripherals there |
+| `reset_sp` | 0x9FFF_FFF8 (top of a 512 MB memory at 0x8000_0000, minus 8) | initial `sp`, as in the Cycle6 VP; crt0 normally sets its own. Set it yourself if your memory is somewhere else |
+| `cacheable_regions` | empty, so the one range below is used | a list of `{from, to}` regions that may be cached, `to` is the last address. Everything outside them is uncached (one AXI transfer per access), so put peripherals there. Regions can overlap |
+| `cacheable_base`, `cacheable_size` | 0x8000_0000, 1 GB (as in CVA6) | the single cacheable range used when `cacheable_regions` is empty |
 | `aux_queue_depth` | 8 | queued writes before the pipeline waits |
 | `arbiter_outstanding` | 4 | read requests the internal arbiter tracks; also the number of writes in flight without a B response |
 | `icache_line_bits`, `icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes` | 128 bits, 16 KB, 128 bits, 32 KB | the cache geometry in bits and bytes. It is set when the core is built (see Build); these fields have to say the same, otherwise it does not compile. The ways (`icache_ways` 4, `dcache_ways` 8) are fixed |
@@ -198,7 +200,22 @@ for B (up to `arbiter_outstanding` in flight).
   is queued or waiting for its B response, so it never returns data older than
   a store the core already wrote; this also covers code the program writes.
   Blocking reads wait for all earlier writes.
-- **Uncached accesses** (outside the cacheable region) are single transfers.
+- **Uncached accesses** (outside all cacheable regions) are single transfers.
+  The regions apply to code and data, as in CVA6. Code from outside the
+  regions is not cached: each instruction is read over AXI as the 8 bytes around
+  it (two reads if a 32-bit instruction crosses an 8-byte boundary), and nothing
+  is put in the I$. The pipeline waits for that read; in CVA6 only the fetch side
+  waits, so the timing of uncached code is approximate. You can also change the
+  regions from your platform code before the simulation starts:
+  `core.add_cacheable_region(from, to)` and `core.clear_cacheable_regions()` (the
+  config regions stay unless you clear them first). The example platform takes
+  `--cacheable FROM:TO`, repeated for several regions, which replaces the config
+  regions.
+- **Same regions as CVA6.** CVA6 describes a region as base and length, with
+  the end not included (`CachedRegionAddrBase`, `CachedRegionLength`). Here a
+  region is `{from, to}` with `to` included, so a CVA6 region is
+  `{base, base + length - 1}`. CVA6's default for `cv64a6_imafdc_sv39` is one
+  region of 1 GB at 0x8000_0000, which is also the default here.
 - **Atomics, page-table walks, FP loads that miss, misaligned accesses:** these
   use a blocking access through the AUX manager; the pipeline waits for the
   response.

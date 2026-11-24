@@ -61,12 +61,16 @@ public:
     void set_clock(sc_core::sc_clock* c) override;
 
 #ifdef ENABLE_AXI_PORT
-    // AXI port build: hand the CPU its AXI port, the clock and the cacheable
-    // address range. Call it before sc_start().
+    // AXI port build: hand the CPU its AXI port and the clock. Call it before
+    // sc_start().
     void attach_axi_port(riscv_axi::AxiPortIf* port, sc_core::sc_in<bool>* clk_port,
-                         sc_core::sc_time period, uint64_t cacheable_base,
-                         uint64_t cacheable_size);
-    // Make [base, base+size) uncached inside the cacheable region, for
+                         sc_core::sc_time period);
+    // Cacheable address regions. An address is cached if it is inside any
+    // region, `to` is the last address of the region. Everything else is
+    // uncached. With no region at all, nothing is cached.
+    void add_cacheable_region(uint64_t from, uint64_t to);
+    void clear_cacheable_regions() { cacheable_regions.clear(); }
+    // Make [base, base+size) uncached inside the cacheable regions, for
     // example a tohost mailbox that something else writes too.
     void set_uncached_window(uint64_t base, uint64_t size) {
       uncached_win_base = base;
@@ -522,8 +526,6 @@ private:
     uint64_t icache_refill_va{0};   // line (virtual) the I$ refill is for
     int  axi_slave_latency{0};      // unused here, kept for shared code
     sc_core::sc_in<bool>* clk_port{nullptr};
-    uint64_t cacheable_base{0x80000000ULL};
-    uint64_t cacheable_size{0x20000000ULL};
     // Stores to a line that is still being refilled. They are applied when
     // the refill arrives.
     struct LinePatch { uint64_t addr; uint64_t value; int size; };
@@ -534,11 +536,16 @@ private:
     uint64_t axi_blk_cached{0};     // cacheable reads whose line was not in the D$
     uint64_t axi_blk_linefill{0};   // FP-load line refills
     uint64_t axi_blk_wq_full{0};    // cycles waiting for room in the write queue
+    uint64_t axi_uncached_fetchs {0}; // instruction fetches outside the cacheable region
     uint64_t axi_last_uncached{0};  // address of the last uncached read
-    uint64_t uncached_win_base{0}, uncached_win_size{0}; // hole in the cacheable region
+    struct Region { uint64_t from, to; };
+    std::vector<Region> cacheable_regions;
+    uint64_t uncached_win_base{0}, uncached_win_size{0}; // hole in the regions
     bool is_cacheable(uint64_t pa) const {
-      return pa >= cacheable_base && pa - cacheable_base < cacheable_size &&
-             !(pa >= uncached_win_base && pa - uncached_win_base < uncached_win_size);
+      if (pa >= uncached_win_base && pa - uncached_win_base < uncached_win_size) return false;
+      for (const Region &r : cacheable_regions)
+        if (pa >= r.from && pa <= r.to) return true;
+      return false;
     }
     void wait_posedge();
     void axi_wait_cycle();

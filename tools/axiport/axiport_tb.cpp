@@ -17,6 +17,9 @@
 // read data in request order.
 //
 // Usage: RISCV_VP_AXIPORT -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter]
+//                         [--cacheable FROM:TO]
+//   --cacheable  a cacheable region, TO is the last address. Can be given
+//                several times and replaces the regions from the config.
 //   --tohost  address of the riscv-tests tohost symbol (default 0x8000_1000)
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 #include <systemc.h>
@@ -394,6 +397,7 @@ int sc_main(int argc, char *argv[]) {
   uint64_t tohost = 0x80001000ULL;
   bool use_splitter = false;
   bool tohost_given = false;
+  std::vector<std::pair<uint64_t, uint64_t>> cacheable;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "-f" && i + 1 < argc) hex = argv[++i];
@@ -404,13 +408,19 @@ int sc_main(int argc, char *argv[]) {
       tohost_given = true;
     }
     else if (a == "--splitter") use_splitter = true;
+    else if (a == "--cacheable" && i + 1 < argc) {
+      std::string v = argv[++i];
+      size_t c = v.find(':');
+      if (c == std::string::npos) { std::cerr << "--cacheable needs FROM:TO\n"; return 1; }
+      cacheable.push_back({std::strtoull(v.substr(0, c).c_str(), nullptr, 0), std::strtoull(v.substr(c + 1).c_str(), nullptr, 0)});
+    }
     else {
-      std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter]\n";
+      std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n";
       return 1;
     }
   }
   if (hex.empty()) {
-    std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter]\n";
+    std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n";
     return 1;
   }
 
@@ -434,6 +444,10 @@ int sc_main(int argc, char *argv[]) {
   // which the platform writes too, so keep it out of the D$. Without the
   // option, 0x8000_1000 is normal program memory and stays cached.
   if (tohost_given) top.core.set_uncached_window(tohost & ~0xFFFULL, 0x1000);
+  if (!cacheable.empty()) {
+    top.core.clear_cacheable_regions();
+    for (auto &r : cacheable) top.core.add_cacheable_region(r.first, r.second);
+  }
   load_ihex(hex, *top.subs[0]->mem, entry);
 
   std::cout << "Cycle6 AXI-port core: " << AXIPORT_DATA_WIDTH << "-bit AXI, entry 0x" << std::hex << entry

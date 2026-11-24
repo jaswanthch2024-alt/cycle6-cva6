@@ -710,6 +710,42 @@ void CPURV64P6_Cycle::Fetch_stage() {
   }
 
 #ifdef ENABLE_AXI_PORT
+  if (!is_cacheable(fetch_pa)) {
+    //like cva6 the code from outside the cacheable region is fetched directly from memory, without going through the I$.
+    unit64_t dw = axi_blocking_read(fetch_pa & ~7ULL, 8);
+    unit64_t off = fetch_pa & 7;
+    unit32_t lo = (dw >> (off * 8)) & 0xFFFF;
+    unit32_t hi = 0;
+    if ((lo & 3) == 3) {                       // 32-bit instruction
+      if (off <= 4) {
+        hi = (dw >> (8 * (off + 2))) & 0xFFFF;
+      } else {                                 // off == 6: upper half is in the next 8 bytes
+        const uint64_t nva = current_pc + 2;
+        uint64_t npa = fetch_pa + 2;
+        if ((nva & 0xFFF) == 0) {              // and on the next page
+          auto tr2 = mmu->translate(nva, csr, MMU::FETCH);
+          if (tr2.fault) {
+            if (!fetch_fault_nonspeculative()) {
+              stall_pcgen = true;
+              fetch_id_next.valid = false;
+              return;
+            }
+            uint64_t tvec = csr.take_exception(tr2.fault_cause, current_pc, nva);
+            pc_redirect_target = tvec;
+            pc_redirect_valid = true;
+            flush_pipeline = true;
+            trap_pending = true;
+            fetch_id_next.valid = false;
+            return;
+          }
+          npa = tr2.paddr;
+        }
+        hi = axi_blocking_read(npa & ~7ULL, 8) & 0xFFFF;
+      }
+    }
+    instr = lo | (hi << 16);
+    axi_uncached_fetches++;
+  } else
   {
     // Instructions come from the I$ data. A missing line is refilled over
     // AXI. A 32-bit instruction at the end of a line also needs the next line.
@@ -4094,13 +4130,16 @@ void CPURV64P6_Cycle::dumpPipelineTrace(const std::string &filename) const {
 
 void CPURV64P6_Cycle::attach_axi_port(riscv_axi::AxiPortIf *port,
                                       sc_core::sc_in<bool> *cp,
-                                      sc_core::sc_time period,
-                                      uint64_t base, uint64_t size) {
+                                      sc_core::sc_time period) {
   axi_top = port;
   clk_port = cp;
   clock_period = period;
-  cacheable_base = base;
-  cacheable_size = size;
+}
+
+void CPURV64P6_Cycle::add_cacheable_region(uint64_t from, uint64_t to) {
+  if (from > to)
+    SC_REPORT_ERROR("cycle6_cva6", "cacheable region has from > to");
+  cacheable_regions.push_back({from, to});
 }
 
 void CPURV64P6_Cycle::wait_posedge() {

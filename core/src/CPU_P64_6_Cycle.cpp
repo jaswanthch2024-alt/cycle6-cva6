@@ -69,7 +69,7 @@ CPURV64P6_Cycle::CPURV64P6_Cycle(sc_core::sc_module_name const &name,
   register_bank->setPC(PC);
   // Initialize Stack Pointer (SP) to the top of memory (minus 8 bytes for
   // alignment)
-  register_bank->setValue(Registers<BaseType>::sp, Memory::SIZE - 8);
+  register_bank->setValue(Registers<BaseType>::sp, DEFAULT_MEMORY_SIZE - 8);
   // Initialize Global Pointer (GP) for bare-metal global variables
   // GP = 0x10FF3: places buffer (gp-2035) at 0x10800, 4-byte aligned, above
   // .text end (0x10722)

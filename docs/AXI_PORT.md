@@ -84,8 +84,9 @@ the HTIF `tohost`, the benchmark result port (0x9000_0018) and a minimal UART
 | Folder | What it is |
 |---|---|
 | `core/include/cycle6/` | the only headers your code includes: `cycle6_cva6.h` (the core), `core_config.h`, `cpu_handle.h`, `axi_port_if.h`, `axi_names.h` |
-| `core/CMakeLists.txt`, `core/src/` | builds the library `cycle6_core` |
-| `inc/`, `src/` | the pipeline model. `cycle6_core` compiles the files it needs; these headers are not on your include path |
+| `core/model/`, `core/src/` | the pipeline model: private headers and sources |
+| `core/CMakeLists.txt` | builds the library `cycle6_core` from `core/` only |
+| `inc/`, `src/` | the virtual prototype around the same model (bus, memory, peripherals) and its other CPU models. The core does not use them |
 | `tools/axiport/` | example system around the core: clock, reset, memory and test devices |
 
 ## Use in your platform
@@ -178,13 +179,13 @@ core/include
 
 Compile the core's own files separately, with the same flags plus
 `-DENABLE_AXI_PORT=1 -DENABLE_AXI_CONTENTION=1 -DENABLE_CYCLE6_MODEL=1
--DENABLE_PIPELINED_ISS=1`, and the extra include paths `inc` and the spdlog
+-DENABLE_PIPELINED_ISS=1`, and the extra include paths `core/model` and the spdlog
 headers. Your own files need neither:
 
 ```
 core/src/cpu_handle.cpp
-src/CPU.cpp  src/CPU_P64_6_Cycle.cpp  src/Instruction.cpp
-src/MemoryInterface.cpp  src/Performance.cpp  src/Registers.cpp
+core/src/CPU.cpp  core/src/CPU_P64_6_Cycle.cpp  core/src/Instruction.cpp
+core/src/MemoryInterface.cpp  core/src/Performance.cpp  core/src/Registers.cpp
 ```
 
 Then link everything with SystemC and pthread.

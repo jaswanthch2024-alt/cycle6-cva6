@@ -408,7 +408,7 @@ costing less to service (fewer AXI beats), never from catching more hits.
 #### 1024-bit AXI + 1024-byte cache lines (combined, directional experiment)
 
 `CYCLE6_AXI1024` build (pre-freeze model, not re-run) with both L1 line widths changed from 16 B to 1024 B
-(`Cache<256, 4, 1024>` / `Cache<256, 8, 1024>` in `inc/CPU_P64_6_Cycle.h`; sets and ways held
+(`Cache<256, 4, 1024>` / `Cache<256, 8, 1024>` in `core/model/CPU_P64_6_Cycle.h`; sets and ways held
 fixed, so capacity grows to **1 MB I$ / 2 MB D$**). Not a shipped configuration — the header was
 edited only for this run and reverted afterwards.
 
@@ -762,36 +762,39 @@ VP_BOOT_STATS=1 ./build_cycle6/RISCV_VP -R 64 \
 
 ```
 cycle6-cva6/
-├── src/
-│   ├── CPU_P64_6_Cycle.cpp   # 6-stage CVA6-aligned pipeline
+├── core/                      # The CPU model, used by the VP and by the standalone AXI core
+│   ├── include/cycle6/        # Public headers of the standalone core (wrapper, config, AXI helpers)
+│   ├── model/                 # Model headers (private to the core library)
+│   │   ├── CPU_P64_6_Cycle.h     # Pipeline state, latches, stats structs
+│   │   ├── Scoreboard.h          # CVA6-aligned scoreboard / ROB (32 entries)
+│   │   ├── StoreBuffer.h         # Split speculative/committed store buffer
+│   │   ├── Cache.h               # N-way set-associative cache; LFSR (matches CVA6) + LRU/MRU/PLRU/NRU/LFU comparison policies
+│   │   ├── MMU.h                 # sv39 ITLB + DTLB + page table walker
+│   │   ├── TLB.h                 # TLB entry and flush logic
+│   │   └── CSR_File.h            # Full M/S/U CSR file + interrupt logic
+│   ├── src/                   # Model sources
+│   │   ├── CPU_P64_6_Cycle.cpp   # 6-stage CVA6-aligned pipeline
+│   │   ├── BASE_ISA.cpp          # Shared ISA execution handlers
+│   │   └── cpu_handle.cpp        # Connects the public interface to the model
+│   └── CMakeLists.txt         # Library cycle6_core (CYCLE6_AXIPORT)
+├── src/                       # The virtual prototype around the core
 │   ├── CPU_P32_6_Cycle.cpp   # 6-stage RV32 pipeline (bare-metal only)
 │   ├── VPTop.cpp             # SoC top-level wiring
 │   ├── VPMain.cpp            # Main entry point, CLI parsing
 │   ├── BusCtrl.cpp           # TLM bus + address decode
 │   ├── Memory.cpp            # 512 MB flat memory model
-│   ├── BASE_ISA.cpp          # Shared ISA execution handlers
 │   └── axi/
 │       └── AxiContentionTop.cpp  # Real matchlib AxiArbiter integration (CYCLE6_AXI only)
-├── inc/
-│   ├── CPU_P64_6_Cycle.h     # Pipeline state, latches, stats structs
-│   ├── Scoreboard.h          # CVA6-aligned scoreboard / ROB (32 entries)
-│   ├── StoreBuffer.h         # Split speculative/committed store buffer
-│   ├── Cache.h               # N-way set-associative cache; LFSR (matches CVA6) + LRU/MRU/PLRU/NRU/LFU comparison policies
-│   ├── MMU.h                 # sv39 ITLB + DTLB + page table walker
-│   ├── CSR_File.h            # Full M/S/U CSR file + interrupt logic
+├── inc/                       # Headers of the virtual prototype
 │   ├── DMA.h                 # Loosely-timed DMA master (TLM)
 │   ├── CLINT.h               # Core-local interrupt controller
 │   ├── PLIC.h                # Platform-level interrupt controller
 │   ├── UART.h                # 16550 UART peripheral
-│   ├── TLB.h                 # TLB entry and flush logic
-│   ├── VPTop.h                # SoC composition
+│   ├── VPTop.h               # SoC composition
 │   └── axi/
 │       ├── AxiContentionTop.h    # Matchlib-free interface (PIMPL) — the CPU never sees matchlib
 │       ├── AxiRefillMaster.h     # Per-source (I$/D$) AXI manager, 2-beat burst reads
 │       └── MinimalAxiMemSlave.h  # Array-backed AXI subordinate, configurable latency
-├── core/                      # The standalone core (CYCLE6_AXIPORT), library cycle6_core
-│   ├── include/cycle6/        # Public headers: the wrapper, config and AXI helpers
-│   └── src/                   # Connects the public interface to the pipeline model
 ├── third_party/
 │   └── matchlib_kit/          # Vendored matchlib (Stuart-Swan Accellera kit), for the AXI builds
 ├── tools/

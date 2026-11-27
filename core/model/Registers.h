@@ -20,7 +20,7 @@
 #include "tlm.h"
 
 #include "Performance.h"
-#include "Memory.h"
+#include "memory_size.h"
 
 #include <cstdio>
 extern uint64_t global_cpu_cycle;
@@ -201,7 +201,7 @@ namespace riscv_tlm {
             perf = Performance::getInstance();
 
             initCSR();
-            register_bank[sp] = Memory::SIZE - 4; // default stack at the end of the memory
+            register_bank[sp] = DEFAULT_MEMORY_SIZE - 4; // default stack at the end of the memory
             register_PC = 0x80000000;       // default _start address
         };
 

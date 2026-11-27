@@ -24,7 +24,7 @@
 #include "Instruction.h"
 #include "MemoryInterface.h"
 #include "Registers.h"
-#include "Memory.h"
+#include "memory_size.h"
 #include "BASE_ISA.h"
 #include "C_extension.h"
 #include "M_extension.h"

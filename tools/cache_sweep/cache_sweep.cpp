@@ -31,7 +31,7 @@
 // and isolating associativity from capacity requires exactly that kind of
 // deliberate construction.
 #include "RuntimeCache.h"
-#include "../../inc/Cache.h"
+#include "../../core/model/Cache.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -42,7 +42,7 @@
 
 // ---- Real trace: load once, replay against every config -----------------
 // Trace format: one lowercase-hex address per line (matches
-// trace_dcache_access() in inc/CPU_P64_6_Cycle.h, VP_DCACHE_TRACE output).
+// trace_dcache_access() in core/model/CPU_P64_6_Cycle.h, VP_DCACHE_TRACE output).
 static std::vector<uint64_t> load_trace(const char *path) {
     std::vector<uint64_t> trace;
     std::FILE *f = std::fopen(path, "r");

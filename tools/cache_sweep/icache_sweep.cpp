@@ -19,7 +19,7 @@
 //
 // Baseline here is 256 sets x 4 ways x 16B, matching production
 // Cache<256,4,16> icache (NOT the 8-way D$ baseline) -- see
-// inc/CPU_P64_6_Cycle.h.
+// core/model/CPU_P64_6_Cycle.h.
 //
 // Traces: VP_ICACHE_TRACE=<path> env var (mirrors VP_DCACHE_TRACE), one
 // fetch PC per line, captured by running the real VP against

@@ -59,7 +59,7 @@ message(STATUS "========================================")
 message(STATUS "Timing Model: ${TIMING_MODEL}")
 message(STATUS "========================================")
 
-include_directories(./inc/)
+include_directories(./core/model/ ./inc/)
 
 # MatchLib kit for the AXI builds, the bundled copy by default. Point it at
 # another copy with the same folders (matchlib-main, matchlib_connections-master,
@@ -115,7 +115,9 @@ endif()
 # =============================================================================
 # Source File Collection
 # =============================================================================
-file(GLOB SRC_ALL "src/*.cpp")
+# The CPU model lives in core/, the VP adds the system around it from src/.
+file(GLOB SRC_ALL "src/*.cpp" "core/src/*.cpp")
+list(FILTER SRC_ALL EXCLUDE REGEX ".*/cpu_handle\\.cpp$")
 
 set(SRC_SIMULATOR "src/Simulator.cpp")
 set(SRC_VP_MAIN  "src/VPMain.cpp")
@@ -170,7 +172,8 @@ endforeach()
 target_compile_definitions(riscv_vp_core PRIVATE SC_ALLOW_DEPRECATED_IEEE_API)
 
 # Ensure public headers are visible to dependents
-target_include_directories(riscv_vp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inc ${SystemC_INCLUDE_DIRS})
+target_include_directories(riscv_vp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core/model
+                           ${CMAKE_CURRENT_SOURCE_DIR}/inc ${SystemC_INCLUDE_DIRS})
 
 # If pipelined ISS is enabled, add 2-stage pipeline sources (for VP only)
 # If pipelined ISS is enabled, select the appropriate CPU model implementation
@@ -179,7 +182,7 @@ if(ENABLE_PIPELINED_ISS)
     # CYCLE6 (6-Stage Cycle-Accurate) model
     target_sources(riscv_vp_core PRIVATE
       src/CPU_P32_6_Cycle.cpp
-      src/CPU_P64_6_Cycle.cpp
+      core/src/CPU_P64_6_Cycle.cpp
     )
     target_compile_definitions(riscv_vp_core PUBLIC ENABLE_PIPELINED_ISS=1 ENABLE_CYCLE6_MODEL=1)
     message(STATUS "Pipelined ISS enabled with CYCLE6 (6-Stage Cycle-Accurate) model")
@@ -202,7 +205,7 @@ if(ENABLE_PIPELINED_ISS)
     endif()
     target_sources(riscv_vp_core PRIVATE
       src/CPU_P32_6_Cycle.cpp
-      src/CPU_P64_6_Cycle.cpp
+      core/src/CPU_P64_6_Cycle.cpp
       src/axi/AxiContentionTop.cpp
     )
     target_include_directories(riscv_vp_core PUBLIC
@@ -253,7 +256,8 @@ if(ENABLE_PIPELINED_ISS)
     target_compile_definitions(riscv_vp_core PUBLIC ENABLE_PIPELINED_ISS=1)
     message(STATUS "Pipelined ISS enabled with LT (Loosely-Timed) model")
   endif()
-  target_include_directories(riscv_vp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inc)
+  target_include_directories(riscv_vp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core/model
+                             ${CMAKE_CURRENT_SOURCE_DIR}/inc)
 endif()
 
 # Always add simple non-pipelined CPU (for TLM simulator)

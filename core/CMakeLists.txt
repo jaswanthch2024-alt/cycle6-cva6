@@ -45,14 +45,16 @@ if(NOT TARGET spdlog::spdlog AND NOT TARGET spdlog::spdlog_header_only)
   endif()
 endif()
 
+# model/ holds the CPU's own headers, they stay private. The other .cpp files
+# in src/ are only used by the VP's other CPU models.
 add_library(cycle6_core
   src/cpu_handle.cpp
-  "${CYCLE6_ROOT}/src/CPU.cpp"
-  "${CYCLE6_ROOT}/src/CPU_P64_6_Cycle.cpp"
-  "${CYCLE6_ROOT}/src/Instruction.cpp"
-  "${CYCLE6_ROOT}/src/MemoryInterface.cpp"
-  "${CYCLE6_ROOT}/src/Performance.cpp"
-  "${CYCLE6_ROOT}/src/Registers.cpp"
+  src/CPU.cpp
+  src/CPU_P64_6_Cycle.cpp
+  src/Instruction.cpp
+  src/MemoryInterface.cpp
+  src/Performance.cpp
+  src/Registers.cpp
 )
 set_property(TARGET cycle6_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_compile_features(cycle6_core PUBLIC cxx_std_17)
@@ -73,7 +75,7 @@ target_compile_definitions(cycle6_core PUBLIC
   CONNECTIONS_ACCURATE_SIM=1 HLS_CATAPULT=1 ENABLE_AC_VCD_TRACE=0)
 
 # Only for building the model itself.
-target_include_directories(cycle6_core PRIVATE "${CYCLE6_ROOT}/inc")
+target_include_directories(cycle6_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/model")
 target_compile_definitions(cycle6_core PRIVATE
   ENABLE_PIPELINED_ISS=1 ENABLE_CYCLE6_MODEL=1 ENABLE_AXI_CONTENTION=1 ENABLE_AXI_PORT=1
   SC_ALLOW_DEPRECATED_IEEE_API)

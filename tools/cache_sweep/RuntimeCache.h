@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// RuntimeCache -- a runtime-parameterized duplicate of inc/Cache.h's
+// RuntimeCache -- a runtime-parameterized duplicate of core/model/Cache.h's
 // N-way set-associative cache model, for cache-geometry sweep experiments.
 //
 // Deliberately a SEPARATE class, not a modification of the production
 // riscv_tlm::Cache<SETS,WAYS,LINE_BYTES> template used by the actual VP
-// pipeline (inc/CPU_P64_6_Cycle.h) -- this keeps the RTL-validated production
+// pipeline (core/model/CPU_P64_6_Cycle.h) -- this keeps the RTL-validated production
 // cache completely untouched. SETS/WAYS/LINE_BYTES are constructor
 // arguments here instead of template parameters, so many geometries can be
 // swept in one compiled binary with no rebuild between configs.
@@ -22,7 +22,7 @@
 class RuntimeCache {
 public:
     // MRU, PLRU, NRU, LFU are all exploration-only (not mirrored in the
-    // production inc/Cache.h -- none are CVA6-relevant options, unlike LRU
+    // production core/model/Cache.h -- none are CVA6-relevant options, unlike LRU
     // which exists there as the documented pre-B8 baseline).
     //   MRU  -- motivated directly by the LFSR-vs-LRU finding: LRU is
     //           pathological on a scan larger than the cache because it

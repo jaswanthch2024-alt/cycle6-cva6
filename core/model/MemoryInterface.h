@@ -16,7 +16,6 @@
 #include "tlm_utils/simple_initiator_socket.h"
 #include "tlm_utils/tlm_quantumkeeper.h"
 
-#include "Memory.h"
 #include <cstdint>
 #include <functional>
 

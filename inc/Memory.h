@@ -23,6 +23,8 @@
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/basic_file_sink.h"
 
+#include "memory_size.h"
+
 namespace riscv_tlm {
 /**
  * @brief Basic TLM-2 memory
@@ -32,9 +34,8 @@ namespace riscv_tlm {
         // TLM-2 socket, defaults to 32-bits wide, base protocol
         tlm_utils::simple_target_socket<Memory> socket;
 
-        /* 16 MBytes */
         enum {
-            SIZE = 0x20000000
+            SIZE = DEFAULT_MEMORY_SIZE
         };
         const sc_core::sc_time LATENCY; // legacy const (kept at zero)
 

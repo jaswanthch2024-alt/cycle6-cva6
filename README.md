@@ -499,7 +499,7 @@ cycle6::cycle6_cva6<core_config, axi_config> core("core");
 ```
 
 The core talks to the outside only through matchlib's `axi::axi4<axi_config>`
-manager port (`axi_rd` and `axi_wr`). Instructions, loads, stores, atomics and
+manager (master) port (`axi_rd` and `axi_wr`). Instructions, loads, stores, atomics and
 page table reads all go over that port with real data. Memory, interconnect and
 peripherals are yours. The TLM build described above is not changed and still
 gives the numbers in this README.
@@ -513,35 +513,51 @@ transactions use AXI ID 0, so answers come back in order.
 | Setting | Unit | Where | Range |
 |---|---|---|---|
 | AXI data width | bits | `dataWidth` in your `axi_config` | any power of two from 64. Tested: 64, 128, 256, 1024, 2048 |
-| Cache line size | bits | `-DVP_ICACHE_LINE_BITS`, `-DVP_DCACHE_LINE_BITS` | 128 to 2048 bits (16 to 256 bytes), power of two |
-| Cache size | bytes | `-DVP_ICACHE_SIZE_BYTES`, `-DVP_DCACHE_SIZE_BYTES` | power of two. The I$ has 4 ways and the D$ has 8, so sets = size / (ways x line) |
+| Cache line size | bits | `icache_line_bits`, `dcache_line_bits` in `core_config` | 128 to 2048 bits (16 to 256 bytes), power of two |
+| Cache size | bytes | `icache_size_bytes`, `dcache_size_bytes` in `core_config` | the I$ has 4 ways and the D$ has 8; size / (ways x line) must be a power of two |
 | Cacheable regions | address | `cacheable_regions` in `core_config`, a list of `{from, to}` (`to` is the last address), or `core.add_cacheable_region(from, to)` at run time | any number of regions, for code and data. Anything outside is uncached. Default: 1 GB at 0x8000_0000, as in CVA6 |
 | Reset PC, reset SP | address | `core_config` | any |
 
-Cache size and line size are set when you build the core, not at run time. The
-`core_config` has fields with the same units (`icache_line_bits`,
-`icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes`) and has to repeat
-the same numbers, so a mismatch does not compile. The older options with line
-size in bytes and the number of sets (`-DVP_DCACHE_LINE_BYTES`, `-DVP_DCACHE_SETS`
-and the I$ versions) still work. Cache ways, the ISA (RV64IMAFDC) and the
-pipeline timing rules are fixed.
+The cache sizes come from your config struct, so the core library does not have
+to be rebuilt for another size. A bad value does not compile. Cache ways, the ISA
+(RV64IMAFDC) and the pipeline timing rules are fixed. Example, a 256 KB D$ with
+2048-bit lines:
 
-Example, a 256 KB D$ with 2048-bit lines and a 1024-bit bus:
+```cpp
+struct core_config : cycle6::core_config_default {
+  static constexpr unsigned icache_size_bytes = 16384,  icache_line_bits = 2048;
+  static constexpr unsigned dcache_size_bytes = 262144, dcache_line_bits = 2048;
+};
+```
+
+Build and run the example platform:
 
 ```sh
 cmake -S . -B build_axiport -DTIMING_MODEL=CYCLE6_AXIPORT -DAXIPORT_DATA_WIDTH=1024 \
-      -DVP_ICACHE_LINE_BITS=2048 -DVP_ICACHE_SIZE_BYTES=16384 \
-      -DVP_DCACHE_LINE_BITS=2048 -DVP_DCACHE_SIZE_BYTES=262144 -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_BUILD_TYPE=Release
 cmake --build build_axiport --target RISCV_VP_AXIPORT -j
 build_axiport/RISCV_VP_AXIPORT -f tests/hex/int_alu_bench.hex --latency 1
 ```
 
+**MatchLib version.** The bundled copy in `third_party/matchlib_kit` is the
+default. `-DMATCHLIB_ROOT=<path>` builds against another copy of the same kit.
+Both port naming styles work, `manager`/`subordinate` and the older
+`master`/`slave`.
+
 `tools/axiport/axiport_tb.cpp` is the example platform (`RISCV_VP_AXIPORT`). It
 has an AXI memory, and `--splitter` puts matchlib's `AxiSplitter` in front of it.
 
-To use the core in your own CMake project, set `TIMING_MODEL` to `CYCLE6_AXIPORT`,
-call `add_subdirectory` on this repo and link `riscv_vp_core`. You need to clone
-with `--recursive` (SystemC 3.0.2 and spdlog are submodules). The steps are in
+The core lives in [`core/`](core/). In your own CMake project:
+
+```cmake
+add_subdirectory(path/to/riscv-vp/core cycle6_core)
+target_link_libraries(my_soc PRIVATE cycle6_core)
+```
+
+and `#include "cycle6/cycle6_cva6.h"`. Your code sees only `core/include`,
+MatchLib and SystemC; the model's headers stay private. The system around the
+core (memory, devices, the example platform) is separate, in `tools/axiport/`.
+SystemC 3.0.2 and spdlog are git submodules. Details are in
 [`docs/AXI_PORT.md`](docs/AXI_PORT.md).
 
 ### What was checked
@@ -560,7 +576,8 @@ with `--recursive` (SystemC 3.0.2 and spdlog are submodules). The steps are in
 ### Not covered
 
 - Timing inside your interconnect is not compared with the CVA6 RTL.
-- Linux has not been booted in this build.
+- Linux booted to a shell on 26 Nov 2026 (64-bit AXI, latency 1, IPC 0.602) on a
+  test platform that is not part of this repository.
 - Atomics are a read and a write, not AXI atomic transactions. AXI error
   responses give a warning, not an exception.
 - ISA, cache ways and the timing model cannot be changed yet.
@@ -768,15 +785,15 @@ cycle6-cva6/
 │   ├── UART.h                # 16550 UART peripheral
 │   ├── TLB.h                 # TLB entry and flush logic
 │   ├── VPTop.h                # SoC composition
-│   ├── axi/
-│   │   ├── AxiContentionTop.h    # Matchlib-free interface (PIMPL) — the CPU never sees matchlib
-│   │   ├── AxiRefillMaster.h     # Per-source (I$/D$) AXI manager, 2-beat burst reads
-│   │   ├── MinimalAxiMemSlave.h  # Array-backed AXI subordinate, configurable latency
-│   │   └── AxiPortIf.h           # What the pipeline needs from its AXI port (CYCLE6_AXIPORT)
-│   └── axiport/
-│       └── cycle6_cva6.h         # The standalone core with a matchlib AXI4 port (CYCLE6_AXIPORT)
+│   └── axi/
+│       ├── AxiContentionTop.h    # Matchlib-free interface (PIMPL) — the CPU never sees matchlib
+│       ├── AxiRefillMaster.h     # Per-source (I$/D$) AXI manager, 2-beat burst reads
+│       └── MinimalAxiMemSlave.h  # Array-backed AXI subordinate, configurable latency
+├── core/                      # The standalone core (CYCLE6_AXIPORT), library cycle6_core
+│   ├── include/cycle6/        # Public headers: the wrapper, config and AXI helpers
+│   └── src/                   # Connects the public interface to the pipeline model
 ├── third_party/
-│   └── matchlib_kit/          # Vendored matchlib (Stuart-Swan Accellera kit), CYCLE6_AXI only
+│   └── matchlib_kit/          # Vendored matchlib (Stuart-Swan Accellera kit), for the AXI builds
 ├── tools/
 │   ├── cache_sweep/            # Fast RuntimeCache hit-rate model (self-checked bit-identical to
 │   │                            #   the production Cache<>), no VP rebuild needed: D$/I$ sets,

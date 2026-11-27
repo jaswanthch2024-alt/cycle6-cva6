@@ -61,6 +61,11 @@ message(STATUS "========================================")
 
 include_directories(./inc/)
 
+# MatchLib kit for the AXI builds, the bundled copy by default. Point it at
+# another copy with the same folders (matchlib-main, matchlib_connections-master,
+# ac_types-master and so on).
+set(MATCHLIB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/matchlib_kit" CACHE PATH "MatchLib kit used by the AXI builds")
+
 # SystemC: the vendored copy by default, so every machine builds against the
 # same version. The CYCLE6_AXI* builds also need SystemC's internal kernel
 # headers (used by MatchLib), which installed packages usually do not ship.
@@ -92,6 +97,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/spdlog/CMakeLists.txt")
   add_subdirectory(spdlog)
 else()
   find_package(spdlog CONFIG REQUIRED)
+endif()
+
+# =============================================================================
+# CYCLE6_AXIPORT: the standalone core (core/) and its example platform
+# =============================================================================
+# The pipeline with a matchlib AXI4 port. Memory and peripherals live outside.
+if(TIMING_MODEL STREQUAL "CYCLE6_AXIPORT")
+  add_subdirectory(core)
+  add_executable(RISCV_VP_AXIPORT tools/axiport/axiport_tb.cpp)
+  target_link_libraries(RISCV_VP_AXIPORT PRIVATE cycle6_core)
+  target_compile_definitions(RISCV_VP_AXIPORT PRIVATE AXIPORT_DATA_WIDTH=${AXIPORT_DATA_WIDTH})
+  target_compile_options(RISCV_VP_AXIPORT PRIVATE -O3 -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
+  return()
 endif()
 
 # =============================================================================
@@ -177,9 +195,10 @@ if(ENABLE_PIPELINED_ISS)
     # C++ templates on the config, so this can't be a runtime flag like
     # VP_AXI_BEATS/VP_CACHE_POLICY/VP_DCACHE_SLOTS). Comparison-only: no CVA6
     # target has ever shipped anything but 64-bit AXI, see AxiConfigWide.h.
-    set(MATCHLIB_KIT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/matchlib_kit")
+    get_filename_component(MATCHLIB_KIT "${MATCHLIB_ROOT}" ABSOLUTE)
+      message(STATUS "MatchLib: ${MATCHLIB_KIT}")
     if(NOT EXISTS "${MATCHLIB_KIT}/matchlib-main/cmod/include/axi/AxiArbiter.h")
-      message(FATAL_ERROR "${TIMING_MODEL} needs the vendored matchlib kit at ${MATCHLIB_KIT} (missing).")
+      message(FATAL_ERROR "${TIMING_MODEL} needs a matchlib kit at ${MATCHLIB_KIT}, see MATCHLIB_ROOT (missing).")
     endif()
     target_sources(riscv_vp_core PRIVATE
       src/CPU_P32_6_Cycle.cpp
@@ -207,33 +226,6 @@ if(ENABLE_PIPELINED_ISS)
     # in this target so the (unmodified, vendored) kit compiles clean.
     target_compile_options(riscv_vp_core PRIVATE -Wno-error -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
     message(STATUS "Pipelined ISS enabled with ${TIMING_MODEL} (matchlib AxiArbiter I\$/D\$ contention)")
-  elseif(TIMING_MODEL STREQUAL "CYCLE6_AXIPORT")
-    # Same pipeline as a standalone core with a matchlib AXI4 port
-    # (inc/axiport/cycle6_cva6.h). Everything goes over AXI, memory and
-    # peripherals live outside. Example platform: tools/axiport/axiport_tb.cpp.
-    set(MATCHLIB_KIT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/matchlib_kit")
-    if(NOT EXISTS "${MATCHLIB_KIT}/matchlib-main/cmod/include/axi/AxiArbiter.h")
-      message(FATAL_ERROR "${TIMING_MODEL} needs the vendored matchlib kit at ${MATCHLIB_KIT} (missing).")
-    endif()
-    target_sources(riscv_vp_core PRIVATE
-      src/CPU_P32_6_Cycle.cpp
-      src/CPU_P64_6_Cycle.cpp
-    )
-    target_include_directories(riscv_vp_core PUBLIC
-      ${MATCHLIB_KIT}/matchlib_examples/include
-      ${MATCHLIB_KIT}/matchlib-main/cmod/include
-      ${MATCHLIB_KIT}/matchlib_connections-master/include
-      ${MATCHLIB_KIT}/ac_types-master/include
-      ${MATCHLIB_KIT}/ac_simutils-master/include
-      ${MATCHLIB_KIT}/ac_math-master/include
-      ${MATCHLIB_KIT}/rapidjson-master/include
-      ${MATCHLIB_KIT}/Boost-Preprocessor-master/include
-    )
-    target_compile_definitions(riscv_vp_core PUBLIC
-      ENABLE_PIPELINED_ISS=1 ENABLE_CYCLE6_MODEL=1 ENABLE_AXI_CONTENTION=1 ENABLE_AXI_PORT=1
-      CONNECTIONS_ACCURATE_SIM=1 HLS_CATAPULT=1 ENABLE_AC_VCD_TRACE=0)
-    target_compile_options(riscv_vp_core PRIVATE -Wno-error -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
-    message(STATUS "Pipelined ISS enabled with CYCLE6_AXIPORT (standalone core, all traffic over a matchlib AXI4 port)")
   elseif(TIMING_MODEL STREQUAL "CYCLE")
     # CYCLE (Cycle-Accurate) model - uses blocking transport with cycle-accurate logic
     target_sources(riscv_vp_core PRIVATE 
@@ -273,14 +265,6 @@ target_sources(riscv_vp_core PRIVATE
 # Executables
 # =============================================================================
 
-if(TIMING_MODEL STREQUAL "CYCLE6_AXIPORT")
-  # RISCV_VP and RISCV_TLM need the TLM memory path, which this build does
-  # not have. Build the AXI example platform instead.
-  add_executable(RISCV_VP_AXIPORT tools/axiport/axiport_tb.cpp)
-  target_link_libraries(RISCV_VP_AXIPORT PRIVATE riscv_vp_core)
-  target_compile_definitions(RISCV_VP_AXIPORT PRIVATE AXIPORT_DATA_WIDTH=${AXIPORT_DATA_WIDTH})
-  target_compile_options(RISCV_VP_AXIPORT PRIVATE -O3 -Wno-unused-parameter -Wno-unused-variable -Wno-deprecated-declarations)
-else()
 # Legacy simulator (uses non-pipelined LT CPU)
 add_executable(RISCV_TLM ${SRC_SIMULATOR})
 target_link_libraries(RISCV_TLM PRIVATE riscv_vp_core)
@@ -294,7 +278,6 @@ target_link_libraries(RISCV_VP PRIVATE riscv_vp_core)
 if(NOT MSVC)
   target_compile_options(RISCV_VP PRIVATE -O3)
 endif()
-endif() # not CYCLE6_AXIPORT
 
 # axi_external_demo -- standalone proof that the VP's AXI master logic can
 # drive a real external AXI port boundary correctly (Track D). Only built

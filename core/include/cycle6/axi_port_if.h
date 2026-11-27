@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What the pipeline needs from its AXI port (AXI port build only). The real
-// implementation is in inc/axiport/cycle6_cva6.h.
+// implementation is in cycle6/cycle6_cva6.h.
 //
 // All instruction and data traffic goes over AXI, there is no TLM path to
 // memory. The pipeline asks, polls and acknowledges like in the CYCLE6_AXI
@@ -48,6 +48,9 @@ public:
   virtual unsigned line_bytes(int m) const = 0;
   // Only for the timing build, always 0 here.
   virtual uint64_t data(int /*m*/) const { return 0; }
+
+  // True if addr fits the AXI address width.
+  virtual bool addr_fits(uint64_t addr) const = 0;
 
   // AUX queue.
   // Queue a write of 1, 2, 4 or 8 aligned bytes. Returns false when the queue

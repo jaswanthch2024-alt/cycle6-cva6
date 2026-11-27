@@ -38,7 +38,8 @@
 #include "CSR_File.h"
 #include "MMU.h"
 #if defined(ENABLE_AXI_PORT)
-#include "axi/AxiPortIf.h"
+#include "cycle6/axi_port_if.h"
+#include <functional>
 #include <vector>
 #elif defined(ENABLE_AXI_CONTENTION)
 #include "axi/AxiContentionTop.h"
@@ -122,7 +123,11 @@ public:
 
     size_t trace_limit{100000};  // Max cycles to record: settable before sc_start()
     size_t trace_idx{0};         // Circular trace buffer index
+#ifdef ENABLE_AXI_PORT
+    std::function<void()> wfi_hook;          // for WFI fast-forward, set by the platform
+#else
     peripherals::CLINT* clint_ptr{nullptr};  // for WFI fast-forward
+#endif
     Registers<BaseType>*    register_bank{nullptr};
 
     // --- Debug: recent store log (circular buffer for SLUB crash diagnosis) ---
@@ -513,9 +518,14 @@ private:
     Cache<VP_ICACHE_SETS, 4, VP_ICACHE_LINE_BYTES> icache;
     Cache<VP_DCACHE_SETS, 8, VP_DCACHE_LINE_BYTES> dcache;
 public:
-    // Geometry this build was compiled with. The cycle6_cva6 config checks it.
-    static constexpr unsigned ICACHE_SETS = VP_ICACHE_SETS, ICACHE_WAYS = 4, ICACHE_LINE_BYTES = VP_ICACHE_LINE_BYTES;
-    static constexpr unsigned DCACHE_SETS = VP_DCACHE_SETS, DCACHE_WAYS = 8, DCACHE_LINE_BYTES = VP_DCACHE_LINE_BYTES;
+    static constexpr unsigned ICACHE_WAYS = 4, DCACHE_WAYS = 8;
+    // The VP_* values above are the defaults. The cycle6_cva6 wrapper sets the
+    // sizes from its config with this, before the simulation starts. Sizes and
+    // lines are in bytes.
+    void set_cache_geometry(unsigned isize, unsigned iline, unsigned dsize, unsigned dline) {
+        icache.set_geometry(isize / (ICACHE_WAYS * iline), iline);
+        dcache.set_geometry(dsize / (DCACHE_WAYS * dline), dline);
+    }
 private:
 
 #if defined(ENABLE_AXI_PORT)
@@ -536,7 +546,7 @@ private:
     uint64_t axi_blk_cached{0};     // cacheable reads whose line was not in the D$
     uint64_t axi_blk_linefill{0};   // FP-load line refills
     uint64_t axi_blk_wq_full{0};    // cycles waiting for room in the write queue
-    uint64_t axi_uncached_fetchs {0}; // instruction fetches outside the cacheable region
+    uint64_t axi_uncached_fetches {0}; // instruction fetches outside the cacheable region
     uint64_t axi_last_uncached{0};  // address of the last uncached read
     struct Region { uint64_t from, to; };
     std::vector<Region> cacheable_regions;

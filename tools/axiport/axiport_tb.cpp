@@ -23,7 +23,7 @@
 //   --tohost  address of the riscv-tests tohost symbol (default 0x8000_1000)
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 #include <systemc.h>
-#include "axiport/cycle6_cva6.h"
+#include "cycle6/cycle6_cva6.h"
 #include <axi/AxiSplitter.h>
 
 #include <cstdio>
@@ -135,8 +135,8 @@ class TbSubordinate : public sc_module {
 
 public:
   sc_in<bool> clk, rst_bar;
-  typename axi_::read::template subordinate<> rd;
-  typename axi_::write::template subordinate<> wr;
+  typename cycle6::axi_names<typename axi_::read>::subordinate rd;
+  typename cycle6::axi_names<typename axi_::write>::subordinate wr;
   std::shared_ptr<SparseMem> mem = std::make_shared<SparseMem>(); // can be shared
   int latency = 0;
   uint64_t htif_tohost = 0x80001000ULL; // tohost symbol of riscv-tests, see --tohost
@@ -202,7 +202,9 @@ private:
       typename axi_::AddrPayload ar = rq_.front().ar;
       rq_.pop_front();
       const unsigned beats = static_cast<unsigned>(ar.len.to_uint()) + 1;
-      uint64_t a = ar.addr.to_uint64();
+      // A single read narrower than the bus has the register address in AR.
+      // The data goes on the byte lanes of the bus word around it.
+      uint64_t a = ar.addr.to_uint64() & ~static_cast<uint64_t>(BB - 1);
       for (unsigned b = 0; b < beats; b++, a += BB) {
         typename axi_::ReadPayload r;
         r.id = ar.id;
@@ -456,14 +458,7 @@ int sc_main(int argc, char *argv[]) {
   sc_start();
   top.core.cpu().printStats();
   if (std::getenv("AXIPORT_DEBUG_STORES")) { // the last committed stores
-    auto &c = top.core.cpu();
-    const size_t n = riscv_tlm::CPURV64P6_Cycle::RECENT_STORE_LOG_SIZE;
-    for (size_t k = 0; k < 16 && k < c.recent_store_idx; k++) {
-      const auto &r = c.recent_stores[(c.recent_store_idx - 16 + k) % n];
-      std::printf("  store pa=0x%llx data=0x%llx size=%d pc=0x%llx cycle=%llu\n",
-                  (unsigned long long)r.pa, (unsigned long long)r.data, r.size,
-                  (unsigned long long)r.pc, (unsigned long long)r.cycle);
-    }
+    top.core.cpu().print_recent_stores(16);
   }
   uint64_t rb = 0, wb = 0;
   for (auto *sub : top.subs) {

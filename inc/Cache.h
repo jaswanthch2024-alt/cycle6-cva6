@@ -20,19 +20,33 @@ namespace riscv_tlm {
 // has LFSR. When comparing, don't use only large sequential scans: they are
 // LRU's worst case. Use workloads with a hot set that gets reused.
 //
-// SETS, WAYS and LINE_BYTES must be powers of 2. The defaults below are
-// placeholders; the CPU uses Cache<256,4,16> and Cache<256,8,16>.
+// SETS, WAYS and LINE_BYTES must be powers of 2. WAYS is fixed. SETS and
+// LINE_BYTES are only the starting values, set_geometry() can change them
+// before the simulation. The CPU starts with Cache<256,4,16> and
+// Cache<256,8,16>.
 template<std::size_t SETS = 64, std::size_t WAYS = 4, std::size_t LINE_BYTES = 64>
 class Cache {
 public:
-    // Line size for code outside the template (AXI burst length).
-    static constexpr std::size_t LineBytes = LINE_BYTES;
 
     // Everything except LFSR is for comparison. MRU, PLRU, NRU and LFU come
     // from tools/cache_sweep/RuntimeCache.h, which has the tests.
     enum class Policy { LFSR, LRU, MRU, PLRU, NRU, LFU };
 
-    Cache() = default;
+    Cache() { set_geometry(SETS, LINE_BYTES); }
+
+    // Change the number of sets and the line size. Both must be powers of 2.
+    // This empties the cache, so call it before the simulation starts.
+    void set_geometry(std::size_t num_sets, std::size_t line_bytes) {
+        sets_n_ = num_sets;
+        line_bytes_ = line_bytes;
+        offset_bits_ = log2c(line_bytes);
+        tag_shift_ = offset_bits_ + log2c(num_sets);
+        sets.assign(num_sets, {});
+        plru_bits.assign(num_sets, {});
+        if (has_data()) data_.assign(num_sets * WAYS * line_bytes, 0);
+    }
+    std::size_t num_sets() const { return sets_n_; }
+    std::size_t line_bytes() const { return line_bytes_; }
 
     // Selects the eviction policy. Default (LFSR) matches CVA6 RTL; LRU is
     // provided for comparison only. Safe to call before or between runs
@@ -44,8 +58,8 @@ public:
     // Returns true on hit, false on miss.
     // On miss: fills an invalid way, else evicts per the active policy.
     bool access(uint64_t addr) {
-        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
-        const uint64_t tag = addr >> TAG_SHIFT;
+        const uint64_t idx = set_index(addr);
+        const uint64_t tag = addr >> tag_shift_;
         total_accesses++;
 
         auto& s = sets[idx];
@@ -116,19 +130,19 @@ public:
     // Line data, only used by the AXI port build. Normally the cache keeps
     // tags only. enable_data() adds the data array. A new line has no valid
     // data until fill() is called with the refill.
-    void enable_data() { data_.assign(SETS * WAYS * LINE_BYTES, 0); }
+    void enable_data() { data_.assign(sets_n_ * WAYS * line_bytes_, 0); }
     bool has_data() const { return !data_.empty(); }
 
-    static constexpr uint64_t line_base(uint64_t addr) { return addr & ~static_cast<uint64_t>(LINE_BYTES - 1); }
+    uint64_t line_base(uint64_t addr) const { return addr & ~static_cast<uint64_t>(line_bytes_ - 1); }
 
     // Bytes of the line, or null if it is missing or still waiting for data.
     // This is not counted as an access.
     const uint8_t* line_data(uint64_t addr) const {
         int w = find_way(addr);
         if (w < 0) return nullptr;
-        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        const uint64_t idx = set_index(addr);
         if (!sets[idx][w].data_valid) return nullptr;
-        return &data_[(idx * WAYS + w) * LINE_BYTES];
+        return &data_[(idx * WAYS + w) * line_bytes_];
     }
     // True if the tag is there, even if the data has not arrived yet.
     bool tag_present(uint64_t addr) const { return find_way(addr) >= 0; }
@@ -137,8 +151,8 @@ public:
     bool fill(uint64_t addr, const uint8_t* bytes) {
         int w = find_way(addr);
         if (w < 0) return false;
-        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
-        std::memcpy(&data_[(idx * WAYS + w) * LINE_BYTES], bytes, LINE_BYTES);
+        const uint64_t idx = set_index(addr);
+        std::memcpy(&data_[(idx * WAYS + w) * line_bytes_], bytes, line_bytes_);
         sets[idx][w].data_valid = true;
         return true;
     }
@@ -146,11 +160,11 @@ public:
     bool patch(uint64_t addr, uint64_t value, int size) {
         int w = find_way(addr);
         if (w < 0) return false;
-        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
+        const uint64_t idx = set_index(addr);
         if (!sets[idx][w].data_valid) return false;
-        uint8_t* line = &data_[(idx * WAYS + w) * LINE_BYTES];
-        const uint64_t off = addr & (LINE_BYTES - 1);
-        for (int i = 0; i < size && off + i < LINE_BYTES; i++)
+        uint8_t* line = &data_[(idx * WAYS + w) * line_bytes_];
+        const uint64_t off = addr & (line_bytes_ - 1);
+        for (int i = 0; i < size && off + i < line_bytes_; i++)
             line[off + i] = static_cast<uint8_t>(value >> (8 * i));
         return true;
     }
@@ -210,20 +224,23 @@ private:
     // per cache). Nonzero seed (an LFSR must never be all-zero).
     uint8_t lfsr{0xACu};
 
-    static constexpr int OFFSET_BITS = log2c(LINE_BYTES);
-    static constexpr int TAG_SHIFT   = log2c(LINE_BYTES) + log2c(SETS);
+    std::size_t sets_n_{SETS};
+    std::size_t line_bytes_{LINE_BYTES};
+    int offset_bits_{0};
+    int tag_shift_{0};
+    uint64_t set_index(uint64_t addr) const { return (addr >> offset_bits_) & (sets_n_ - 1); }
 
-    std::array<std::array<Line, WAYS>, SETS> sets{};
+    std::vector<std::array<Line, WAYS>> sets;
     std::vector<uint8_t> data_; // empty unless enable_data()
 
     int find_way(uint64_t addr) const {
-        const uint64_t idx = (addr >> OFFSET_BITS) & (SETS - 1);
-        const uint64_t tag = addr >> TAG_SHIFT;
+        const uint64_t idx = set_index(addr);
+        const uint64_t tag = addr >> tag_shift_;
         for (std::size_t w = 0; w < WAYS; w++)
             if (sets[idx][w].valid && sets[idx][w].tag == tag) return static_cast<int>(w);
         return -1;
     }
-    std::array<std::array<uint8_t, (WAYS > 1 ? WAYS - 1 : 1)>, SETS> plru_bits{};
+    std::vector<std::array<uint8_t, (WAYS > 1 ? WAYS - 1 : 1)>> plru_bits;
     uint64_t total_accesses{0};
     uint64_t total_hits{0};
 };

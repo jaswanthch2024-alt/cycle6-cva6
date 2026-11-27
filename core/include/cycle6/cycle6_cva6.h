@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Cycle6 (CVA6) core as one SystemC module with a matchlib AXI4 port.
-// Only for the CYCLE6_AXIPORT build.
 //
 //   cycle6::cycle6_cva6<my_core_config, my_axi_config> core("core");
 //   core.clk(clk);  core.rst_bar(rst_bar);
@@ -9,8 +8,10 @@
 //   core.axi_wr(write_chan);  // axi::axi4<my_axi_config>::write::chan<>
 //
 // Memory and peripherals are outside, behind the AXI port. The core has no
-// TLM path to memory. The TLM sockets it inherits are bound to a trap that
-// reports an error if anything uses them.
+// TLM path to memory.
+//
+// This header only needs SystemC, matchlib and the other cycle6/ headers. The
+// pipeline model is compiled into the cycle6_core library.
 //
 // Inside there are three AXI requesters: I$ refills, D$ refills and a helper
 // (AUX) for writes and single reads. The reads of all three go through
@@ -27,61 +28,18 @@
 #include <nvhls_assert.h>
 #include <axi/axi4.h>
 #include <axi/AxiArbiter.h>
-#include "tlm_utils/simple_initiator_socket.h"
-#include "tlm_utils/simple_target_socket.h"
-#include "spdlog/spdlog.h"
-#include "spdlog/sinks/stdout_sinks.h"
 
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 
-#include "CPU_P64_6_Cycle.h"
-#include "axi/AxiPortIf.h"
+#include "cycle6/axi_names.h"
+#include "cycle6/axi_port_if.h"
+#include "cycle6/core_config.h"
+#include "cycle6/cpu_handle.h"
 
 namespace cycle6 {
-
-// An address range, `to` is the last address in it.
-struct region {
-  uint64_t from, to;
-};
-
-// Core settings. Derive from this and change what you need.
-struct core_config_default {
-  // First fetch address. The constructor argument overrides it.
-  static constexpr uint64_t reset_pc = 0x80000000ULL;
-  // Cacheable regions, normally the DRAM. Anything outside them is uncached
-  // and goes out as single AXI transfers, so put peripherals there. Give a
-  // list like this in your own config (to is the last address):
-  //   static constexpr std::array<cycle6::region, 2> cacheable_regions = {{
-  //       {0x80000000, 0x8FFFFFFF}, {0xA0000000, 0xA0FFFFFF}}};
-  // The list is empty by default, then the one range below is used.
-  static constexpr std::array<region, 0> cacheable_regions{};
-  static constexpr uint64_t cacheable_base = 0x80000000ULL;
-  static constexpr uint64_t cacheable_size = 0x40000000ULL; // 1 GB, as in CVA6
-  // Start value of sp. Real CVA6 leaves it to crt0. The Cycle6 VP puts it at
-  // the top of its RAM and this does the same. 0 leaves sp at 0.
-  static constexpr uint64_t reset_sp = 0x9FFFFFF8ULL; // top of a 512 MB memory, minus 8
-  // Cache geometry is set when building the core, with the CMake options
-  // VP_ICACHE_LINE_BITS, VP_ICACHE_SIZE_BYTES, VP_DCACHE_LINE_BITS and
-  // VP_DCACHE_SIZE_BYTES. The default is CVA6: I$ 16 KB 4 ways, D$ 32 KB
-  // 8 ways, 128 bit lines. These fields must say the same as the build,
-  // otherwise it does not compile. The ways are fixed.
-  static constexpr unsigned icache_line_bits = VP_ICACHE_LINE_BYTES * 8;
-  static constexpr unsigned icache_size_bytes = VP_ICACHE_SETS * 4 * VP_ICACHE_LINE_BYTES;
-  static constexpr unsigned icache_ways = 4;
-  static constexpr unsigned dcache_line_bits = VP_DCACHE_LINE_BYTES * 8;
-  static constexpr unsigned dcache_size_bytes = VP_DCACHE_SETS * 8 * VP_DCACHE_LINE_BYTES;
-  static constexpr unsigned dcache_ways = 8;
-  // The ISA is fixed: RV64IMAFDC, M/S/U, Sv39.
-  // How many writes and reads can wait in the AUX queue.
-  static constexpr unsigned aux_queue_depth = 8;
-  // Reads the arbiter keeps track of, and writes in flight without a B
-  // response.
-  static constexpr int arbiter_outstanding = 4;
-  static constexpr bool debug = false;
-};
 
 template <typename CoreCfg, typename AxiCfg>
 class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
@@ -90,20 +48,22 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   typedef typename axi_::ReadPayload ReadPayload;
   typedef typename axi_::WritePayload WritePayload;
   typedef typename axi_::WRespPayload WRespPayload;
-  typedef riscv_tlm::CPURV64P6_Cycle Core;
 
   static constexpr unsigned BUS_BYTES = AxiCfg::dataWidth / 8;
-  static constexpr unsigned ILB = Core::ICACHE_LINE_BYTES;
-  static constexpr unsigned DLB = Core::DCACHE_LINE_BYTES;
+  static constexpr unsigned ILB = CoreCfg::icache_line_bits / 8;
+  static constexpr unsigned DLB = CoreCfg::dcache_line_bits / 8;
 
-  static_assert(CoreCfg::icache_ways == Core::ICACHE_WAYS &&
-                    CoreCfg::icache_line_bits == Core::ICACHE_LINE_BYTES * 8 &&
-                    CoreCfg::icache_size_bytes == Core::ICACHE_SETS * Core::ICACHE_WAYS * Core::ICACHE_LINE_BYTES,
-                "I$ config does not match the build (VP_ICACHE_LINE_BITS, VP_ICACHE_SIZE_BYTES, 4 ways)");
-  static_assert(CoreCfg::dcache_ways == Core::DCACHE_WAYS &&
-                    CoreCfg::dcache_line_bits == Core::DCACHE_LINE_BYTES * 8 &&
-                    CoreCfg::dcache_size_bytes == Core::DCACHE_SETS * Core::DCACHE_WAYS * Core::DCACHE_LINE_BYTES,
-                "D$ config does not match the build (VP_DCACHE_LINE_BITS, VP_DCACHE_SIZE_BYTES, 8 ways)");
+  static constexpr bool pow2(unsigned v) { return v != 0 && (v & (v - 1)) == 0; }
+  static constexpr bool good_cache(unsigned size, unsigned line_bits, unsigned ways) {
+    return line_bits >= 128 && line_bits <= 2048 && pow2(line_bits) && size % (ways * (line_bits / 8)) == 0 &&
+           pow2(size / (ways * (line_bits / 8)));
+  }
+  static_assert(CoreCfg::icache_ways == ICACHE_WAYS && CoreCfg::dcache_ways == DCACHE_WAYS,
+                "the ways are fixed: I$ 4, D$ 8");
+  static_assert(good_cache(CoreCfg::icache_size_bytes, CoreCfg::icache_line_bits, ICACHE_WAYS),
+                "bad I$ config: line 128 to 2048 bits, line and number of sets powers of two");
+  static_assert(good_cache(CoreCfg::dcache_size_bytes, CoreCfg::dcache_line_bits, DCACHE_WAYS),
+                "bad D$ config: line 128 to 2048 bits, line and number of sets powers of two");
   static_assert(AxiCfg::dataWidth >= 64 && (AxiCfg::dataWidth & (AxiCfg::dataWidth - 1)) == 0,
                 "AXI data width must be a power of two, at least 64 bits");
   static_assert(AxiCfg::useWriteStrobes != 0, "byte and half-word stores need write strobes");
@@ -125,46 +85,37 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
  private:
   AxiArbiter<AxiCfg, NUM_MASTERS, CoreCfg::arbiter_outstanding> arbiter_;
   // Only AUX writes, so writes need no arbiter. AUX drives the write port.
-  typename axi_::write::template manager<> aux_wr_;
+  typename axi_names<typename axi_::write>::manager aux_wr_;
 
  public:
   // The AXI port. Bind it to an axi4<AxiCfg> read and write channel.
-  typename axi_::read::template manager<> &axi_rd;
-  typename axi_::write::template manager<> &axi_wr;
+  typename axi_names<typename axi_::read>::manager &axi_rd;
+  typename axi_names<typename axi_::write>::manager &axi_wr;
 
   SC_HAS_PROCESS(cycle6_cva6);
 
   explicit cycle6_cva6(sc_module_name nm, uint64_t reset_pc = CoreCfg::reset_pc)
       : sc_module(nm), clk("clk"), rst_bar("rst_bar"), timer_irq("timer_irq"),
         soft_irq("soft_irq"), ext_irq("ext_irq"), arbiter_("arbiter"), aux_wr_("aux_wr"),
-        axi_rd(arbiter_.axi_rd_s), axi_wr(aux_wr_), trap_("tlm_trap"),
+        axi_rd(arbiter_.axi_rd_s), axi_wr(aux_wr_),
         idle_wch_("idle_wch"), idle_wsub_("idle_wsub") {
-    if (!spdlog::get("my_logger")) { // the CPU code logs with this name
-      auto lg = spdlog::stderr_logger_mt("my_logger");
-      lg->set_level(spdlog::level::warn);
-      lg->set_pattern("[cycle6] %v");
-    }
-    cpu_ = new Core("cpu", reset_pc, CoreCfg::debug);
-    cpu_->register_bank->setValue(riscv_tlm::Registers<uint64_t>::sp, CoreCfg::reset_sp);
+    cpu_ = CpuHandle::create("cpu", reset_pc, CoreCfg::debug);
+    cpu_->set_cache_geometry(CoreCfg::icache_size_bytes, ILB, CoreCfg::dcache_size_bytes, DLB);
+    cpu_->set_register(2, CoreCfg::reset_sp); // x2 is sp
     cpu_->attach_axi_port(this, &clk, sc_time(10, SC_NS));
     if (CoreCfg::cacheable_regions.size() == 0)
       cpu_->add_cacheable_region(CoreCfg::cacheable_base, CoreCfg::cacheable_base + CoreCfg::cacheable_size - 1);
     else
       for (const region &r : CoreCfg::cacheable_regions) cpu_->add_cacheable_region(r.from, r.to);
-    cpu_->timer_irq_in(timer_irq);
-    cpu_->msip_irq_in(soft_irq);
-    cpu_->ext_irq_in(ext_irq);
-    cpu_->instr_bus.bind(trap_.instr_t);
-    cpu_->mem_intf->data_bus.bind(trap_.data_t);
-    trap_.irq_i.bind(cpu_->irq_line_socket);
+    cpu_->connect_irqs(timer_irq, soft_irq, ext_irq);
 
     arbiter_.clk(clk);
     arbiter_.reset_bar(rst_bar);
     for (int i = 0; i < NUM_MASTERS; i++) {
       rch_[i] = new typename axi_::read::template chan<>(sc_gen_unique_name("rch"));
       wch_[i] = new typename axi_::write::template chan<>(sc_gen_unique_name("wch"));
-      mrd_[i] = new typename axi_::read::template manager<>(sc_gen_unique_name("mrd"));
-      mwr_[i] = new typename axi_::write::template manager<>(sc_gen_unique_name("mwr"));
+      mrd_[i] = new typename axi_names<typename axi_::read>::manager(sc_gen_unique_name("mrd"));
+      mwr_[i] = new typename axi_names<typename axi_::write>::manager(sc_gen_unique_name("mwr"));
       (*mrd_[i])(*rch_[i]);
       (*mwr_[i])(*wch_[i]);
       arbiter_.axi_rd_m_ar[i](rch_[i]->ar);
@@ -194,7 +145,7 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   }
 
   // The pipeline model, for example cpu().printStats().
-  Core &cpu() { return *cpu_; }
+  CpuHandle &cpu() { return *cpu_; }
   // Change the cacheable regions before the simulation starts, for example
   // if your platform builds its memory map at run time. The config regions
   // stay, call clear_cacheable_regions() first to replace them.
@@ -228,6 +179,8 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   bool busy(int m) const override { return lines_[m].req; }
   unsigned line_bytes(int m) const override { return lines_[m].lb; }
 
+  bool addr_fits(uint64_t a) const override { return AxiCfg::addrWidth >= 64 || (a >> AxiCfg::addrWidth) == 0; }
+
   // AxiPortIf: AUX queue
   bool post_write(uint64_t addr, uint64_t value, int size) override {
     if (aux_q_.size() >= CoreCfg::aux_queue_depth) return false;
@@ -252,22 +205,6 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   bool aux_idle() const override { return aux_q_.empty() && !aux_busy_ && writes_out_ == 0; }
 
  private:
-  // The CPU has TLM sockets that must be bound to something. Any access
-  // through them is a bug here and gets reported.
-  struct TlmTrap : sc_module {
-    tlm_utils::simple_target_socket<TlmTrap> instr_t, data_t;
-    tlm_utils::simple_initiator_socket<TlmTrap> irq_i;
-    explicit TlmTrap(sc_module_name n) : sc_module(n), instr_t("instr_t"), data_t("data_t"), irq_i("irq_i") {
-      instr_t.register_b_transport(this, &TlmTrap::bt);
-      data_t.register_b_transport(this, &TlmTrap::bt);
-    }
-    void bt(tlm::tlm_generic_payload &t, sc_time &) {
-      SC_REPORT_ERROR("cycle6_cva6", ("unexpected TLM access at 0x" + std::to_string(t.get_address()) +
-                                      ": in the AXI-port build all traffic must use AXI").c_str());
-      t.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
-    }
-  };
-
   struct LineState {
     bool req = false, resp = false, err = false;
     uint32_t seq = 0, resp_seq = 0;
@@ -282,14 +219,13 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     int size;
   };
 
-  Core *cpu_ = nullptr;
-  TlmTrap trap_;
+  CpuHandle *cpu_ = nullptr;
   typename axi_::write::template chan<> idle_wch_;
-  typename axi_::write::template subordinate<> idle_wsub_;
+  typename axi_names<typename axi_::write>::subordinate idle_wsub_;
   typename axi_::read::template chan<> *rch_[NUM_MASTERS];
   typename axi_::write::template chan<> *wch_[NUM_MASTERS];
-  typename axi_::read::template manager<> *mrd_[NUM_MASTERS];
-  typename axi_::write::template manager<> *mwr_[NUM_MASTERS];
+  typename axi_names<typename axi_::read>::manager *mrd_[NUM_MASTERS];
+  typename axi_names<typename axi_::write>::manager *mwr_[NUM_MASTERS];
   LineState lines_[2];
   std::deque<AuxOp> aux_q_;
   bool aux_busy_ = false;
@@ -318,12 +254,14 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   }
 
   void check_addr(uint64_t a) {
-    if (AxiCfg::addrWidth < 64 && (a >> AxiCfg::addrWidth) != 0)
+    if (!addr_fits(a))
       SC_REPORT_ERROR("cycle6_cva6", "address does not fit the AXI address width");
   }
 
   // Read nbytes at addr into buf. A block wider than the bus is one burst.
-  // A smaller one is one beat and the bytes are taken from their lanes.
+  // A smaller one is one beat and the bytes are taken from their lanes. Its
+  // AR carries the real address, so a peripheral sees which register is read,
+  // and also the real size when the config has useVariableBeatSize.
   bool read_block(int m, uint64_t addr, unsigned nbytes, uint8_t *buf) {
     check_addr(addr);
     const unsigned beats = nbytes >= BUS_BYTES ? nbytes / BUS_BYTES : 1;
@@ -331,9 +269,9 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     const unsigned lane0 = static_cast<unsigned>(addr - base);
     AddrPayload ar;
     ar.id = 0;
-    ar.addr = base;
+    ar.addr = nbytes < BUS_BYTES ? addr : base;
     if (axi_::ALEN_WIDTH > 0) ar.len = beats - 1;
-    if (axi_::ASIZE_WIDTH > 0) ar.size = log2u(BUS_BYTES);
+    if (axi_::ASIZE_WIDTH > 0) ar.size = log2u(nbytes < BUS_BYTES ? nbytes : BUS_BYTES);
     if (axi_::BURST_WIDTH > 0) ar.burst = axi::AXI4_Encoding::AXBURST::INCR;
     mrd_[m]->ar.Push(ar);
     bool err = false;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "CPU_P64_6_Cycle.h"
+#ifndef ENABLE_AXI_PORT
 #include "CLINT.h"
+#endif
 #include "spdlog/spdlog.h"
 #include <iostream>
 #include <cstdlib>
@@ -203,8 +205,8 @@ void CPURV64P6_Cycle::set_clock(sc_core::sc_clock *c) {
     // Beats per refill = line bytes / bus bytes, per cache: 16 B lines on the
     // 64-bit bus give 2 beats, as in wt_axi_adapter.sv; the 128-bit build
     // gives 1. VP_AXI_BEATS overrides both.
-    int icache_burst_beats = static_cast<int>(decltype(icache)::LineBytes / (riscv_axi::AxiCfg::dataWidth / 8));
-    int dcache_burst_beats = static_cast<int>(decltype(dcache)::LineBytes / (riscv_axi::AxiCfg::dataWidth / 8));
+    int icache_burst_beats = static_cast<int>(icache.line_bytes() / (riscv_axi::AxiCfg::dataWidth / 8));
+    int dcache_burst_beats = static_cast<int>(dcache.line_bytes() / (riscv_axi::AxiCfg::dataWidth / 8));
     if (icache_burst_beats < 1) icache_burst_beats = 1;
     if (dcache_burst_beats < 1) dcache_burst_beats = 1;
     if (const char *beats = std::getenv("VP_AXI_BEATS")) {
@@ -237,9 +239,13 @@ void CPURV64P6_Cycle::cycle_thread() {
     // WFI: move mtime to one tick before mtimecmp, then sleep until an
     // interrupt line changes instead of stepping every cycle (BUG-24).
     if (wfi_stall) {
+#ifdef ENABLE_AXI_PORT
+      if (wfi_hook) wfi_hook();
+#else
       if (clint_ptr) {
         clint_ptr->fast_forward_to_deadline();
       }
+#endif
       // WFI wakes on any pending enabled interrupt even with SIE clear.
       // Linux idles with SIE=0 and sets it right after the wfi, so resume at
       // wfi+4 and let that instruction enable the interrupt.
@@ -711,11 +717,27 @@ void CPURV64P6_Cycle::Fetch_stage() {
 
 #ifdef ENABLE_AXI_PORT
   if (!is_cacheable(fetch_pa)) {
+    // An uncached fetch is a real bus read, so a wrong path one is never sent.
+    // Wait until the fetch is certain.
+    if (!fetch_fault_nonspeculative()) {
+      stall_pcgen = true;
+      fetch_id_next.valid = false;
+      return;
+    }
+    if (!axi_top->addr_fits(fetch_pa)) { // nothing there on this bus
+      uint64_t tvec = csr.take_exception(CAUSE::INSTR_ACCESS, current_pc, current_pc);
+      pc_redirect_target = tvec;
+      pc_redirect_valid = true;
+      flush_pipeline = true;
+      trap_pending = true;
+      fetch_id_next.valid = false;
+      return;
+    }
     //like cva6 the code from outside the cacheable region is fetched directly from memory, without going through the I$.
-    unit64_t dw = axi_blocking_read(fetch_pa & ~7ULL, 8);
-    unit64_t off = fetch_pa & 7;
-    unit32_t lo = (dw >> (off * 8)) & 0xFFFF;
-    unit32_t hi = 0;
+    uint64_t dw = axi_blocking_read(fetch_pa & ~7ULL, 8);
+    uint64_t off = fetch_pa & 7;
+    uint32_t lo = (dw >> (off * 8)) & 0xFFFF;
+    uint32_t hi = 0;
     if ((lo & 3) == 3) {                       // 32-bit instruction
       if (off <= 4) {
         hi = (dw >> (8 * (off + 2))) & 0xFFFF;
@@ -762,7 +784,7 @@ void CPURV64P6_Cycle::Fetch_stage() {
     if (!ihit) stats.icache_misses++;
     const uint8_t *l0 = ihit ? icache.line_data(current_pc) : nullptr;
     if (!l0) { start_refill(current_pc, fetch_pa); return; }
-    constexpr uint64_t ILB = CPURV64P6_Cycle::ICACHE_LINE_BYTES;
+    const uint64_t ILB = icache.line_bytes();
     const uint64_t off = current_pc & (ILB - 1);
     uint32_t lo = l0[off] | (static_cast<uint32_t>(l0[off + 1]) << 8);
     uint32_t hi = 0;
@@ -2064,13 +2086,13 @@ void CPURV64P6_Cycle::EX_stage() {
       uint64_t axi_result = dmf.result;
       {
         const uint64_t la = axi_top->line_addr(AxiM::DCACHE);
-        constexpr uint64_t DLB = CPURV64P6_Cycle::DCACHE_LINE_BYTES;
-        uint8_t buf[DLB];
+        const uint64_t DLB = dcache.line_bytes();
+        uint8_t buf[riscv_axi::AxiPortIf::MAX_LINE_BYTES];
         std::memcpy(buf, axi_top->line(AxiM::DCACHE), DLB);
         if (axi_top->error(AxiM::DCACHE))
           logger->warn("AXI error response on D$ refill of {:#x}", la);
         for (const auto &pt : dline_patches)
-          if (Cache<1, 1, DLB>::line_base(pt.addr) == la)
+          if (dcache.line_base(pt.addr) == la)
             for (int i = 0; i < pt.size; i++)
               buf[(pt.addr - la) + i] = static_cast<uint8_t>(pt.value >> (8 * i));
         dline_patches.clear();
@@ -2729,7 +2751,7 @@ void CPURV64P6_Cycle::EX_stage() {
         bool dhit = dcache.access(addr);
         const uint8_t *dl = dhit ? dcache.line_data(addr) : nullptr;
         if (dl) {
-          uint64_t v = extract_load(dl, addr & (DCACHE_LINE_BYTES - 1), issue_ex_reg.funct3);
+          uint64_t v = extract_load(dl, addr & (dcache.line_bytes() - 1), issue_ex_reg.funct3);
           if (int ls = load_hit_free_slot(); ls >= 0) {
             auto &lf = load_hit_pipe[ls];
             lf.busy = true;
@@ -4190,8 +4212,7 @@ uint64_t CPURV64P6_Cycle::axi_blocking_read(uint64_t addr, int size) {
 // Refill the D$ line for addr and wait for it. The tag must be there
 // already, Cache::access() allocates it.
 void CPURV64P6_Cycle::axi_blocking_line_fill(uint64_t addr) {
-  constexpr uint64_t DLB = DCACHE_LINE_BYTES;
-  const uint64_t la = Cache<1, 1, DLB>::line_base(addr);
+  const uint64_t la = dcache.line_base(addr);
   axi_blk_linefill++;
   while (!axi_top->post_read(la, -1))
     axi_wait_cycle();
@@ -4203,7 +4224,7 @@ void CPURV64P6_Cycle::axi_blocking_line_fill(uint64_t addr) {
   // The queue is in order, so memory has every earlier store already. The
   // pending patches for this line are older than the data just read.
   for (auto it = dline_patches.begin(); it != dline_patches.end();)
-    it = (Cache<1, 1, DLB>::line_base(it->addr) == la) ? dline_patches.erase(it) : it + 1;
+    it = (dcache.line_base(it->addr) == la) ? dline_patches.erase(it) : it + 1;
   dcache.fill(la, axi_top->read_line());
   axi_top->read_ack();
 }
@@ -4214,8 +4235,8 @@ void CPURV64P6_Cycle::axi_blocking_line_fill(uint64_t addr) {
 uint64_t CPURV64P6_Cycle::axi_mem_read(uint64_t addr, int size) {
   if (is_cacheable(addr)) {
     if (const uint8_t *l = dcache.line_data(addr)) {
-      const uint64_t off = addr & (DCACHE_LINE_BYTES - 1);
-      if (off + size <= DCACHE_LINE_BYTES) {
+      const uint64_t off = addr & (dcache.line_bytes() - 1);
+      if (off + size <= dcache.line_bytes()) {
         uint64_t v = 0;
         for (int i = 0; i < size; i++)
           v |= static_cast<uint64_t>(l[off + i]) << (8 * i);

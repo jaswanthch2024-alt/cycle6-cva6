@@ -22,13 +22,30 @@ gives the published results; this is a separate build.
   Matchlib's Connections library needs SystemC's internal kernel headers, which
   distribution packages often do not ship; if you build against your own
   SystemC, it must provide them (SystemC 3.0.x built from source does).
-- Matchlib is vendored in `third_party/matchlib_kit`, the same `axi/axi4.h` as
-  matchlib-main. Your platform and the core must be compiled with the same
+- Matchlib is vendored in `third_party/matchlib_kit` and used by default. To
+  build against your own copy of the same kit, pass `-DMATCHLIB_ROOT=<path>`
+  (the folder that holds `matchlib-main`, `matchlib_connections-master`,
+  `ac_types-master` and so on). Versions that call the port classes
+  `master`/`slave` and versions that call them `manager`/`subordinate` both
+  work. Your platform and the core must be compiled with the same
   matchlib/Connections settings. The core is built with `CONNECTIONS_ACCURATE_SIM`
-  and `HLS_CATAPULT`, which the `riscv_vp_core` target passes on to everything
+  and `HLS_CATAPULT`, which the `cycle6_core` target passes on to everything
   that links it.
 
 ## Build
+
+To use an installed SystemC and your own MatchLib instead of the bundled ones:
+
+```sh
+SYSTEMC_HOME=/opt/systemc cmake -S . -B build_axiport -DTIMING_MODEL=CYCLE6_AXIPORT \
+      -DUSE_LOCAL_SYSTEMC=OFF -DMATCHLIB_ROOT=<path to the kit> -DCMAKE_BUILD_TYPE=Release
+```
+
+This was tested with SystemC 2.3.3 in `/opt/systemc` and the MatchLib examples
+kit at commit `a1934c9`: the 31 programs in `tests/hex` give the same results as
+with the bundled versions.
+
+With the bundled versions:
 
 ```sh
 cmake -S . -B build_axiport -DTIMING_MODEL=CYCLE6_AXIPORT -DAXIPORT_DATA_WIDTH=128 \
@@ -36,22 +53,9 @@ cmake -S . -B build_axiport -DTIMING_MODEL=CYCLE6_AXIPORT -DAXIPORT_DATA_WIDTH=1
 cmake --build build_axiport --target RISCV_VP_AXIPORT -j
 ```
 
-The cache line size (in bits) and the cache size (in bytes) are build options.
-Both must be powers of two. Leave them out for the CVA6 default (128 bit lines,
-I$ 16 KB, D$ 32 KB):
-
-```sh
-cmake -S . -B build_l512 -DTIMING_MODEL=CYCLE6_AXIPORT -DAXIPORT_DATA_WIDTH=128 \
-      -DVP_ICACHE_LINE_BITS=512 -DVP_ICACHE_SIZE_BYTES=16384 \
-      -DVP_DCACHE_LINE_BITS=512 -DVP_DCACHE_SIZE_BYTES=262144   # 64 byte lines, D$ 256 KB
-```
-
-The line can be 128 to 2048 bits. The I$ has 4 ways and the D$ has 8, so the
-sets are size / (ways x line size). A line wider than the bus is refilled with
-one burst of line / bus width beats. The older options also work: line size in
-bytes (`VP_DCACHE_LINE_BYTES`) and the number of sets (`VP_DCACHE_SETS`), the
-same for the I$. Do not give two values that disagree, the build stops with a
-message.
+The cache line size (in bits) and the cache size (in bytes) are set in your
+core config, see `CoreCfg` below. The core library is the same for every size.
+The `VP_*CACHE_*` CMake options of the other builds do not apply here.
 
 `AXIPORT_DATA_WIDTH` only sets the width used by the example platform (64, 128,
 256, 1024 and 2048 were tested); in your own platform the width comes from your
@@ -75,36 +79,47 @@ The example platform is the reference for "does it run": it holds memory,
 the HTIF `tohost`, the benchmark result port (0x9000_0018) and a minimal UART
 (0x1000_0000).
 
+## Core and system folders
+
+| Folder | What it is |
+|---|---|
+| `core/include/cycle6/` | the only headers your code includes: `cycle6_cva6.h` (the core), `core_config.h`, `cpu_handle.h`, `axi_port_if.h`, `axi_names.h` |
+| `core/CMakeLists.txt`, `core/src/` | builds the library `cycle6_core` |
+| `inc/`, `src/` | the pipeline model. `cycle6_core` compiles the files it needs; these headers are not on your include path |
+| `tools/axiport/` | example system around the core: clock, reset, memory and test devices |
+
 ## Use in your platform
 
 ### Getting the core into your CMake project
 
 ```cmake
-set(TIMING_MODEL CYCLE6_AXIPORT CACHE STRING "")   # before add_subdirectory
-set(BUILD_ROBUST_HEX OFF CACHE BOOL "")
-add_subdirectory(path/to/riscv-vp)                 # builds SystemC, spdlog, riscv_vp_core
-
+add_subdirectory(path/to/riscv-vp/core cycle6_core)
 add_executable(my_soc my_soc.cpp)
-target_link_libraries(my_soc PRIVATE riscv_vp_core)  # include paths, matchlib, definitions
-set_target_properties(my_soc PROPERTIES CXX_STANDARD 17)
+target_link_libraries(my_soc PRIVATE cycle6_core)
 ```
 
-The cache options above are set the same way, before `add_subdirectory`:
-`set(VP_DCACHE_LINE_BITS 512 CACHE STRING "")`.
-This was tested from an outside project that uses the `axi4` configuration
-from the integration request (128-bit data, 32-bit address, 4-bit ID, bursts
-up to 256) with matchlib's own testbench `Subordinate` (`axi/testbench/Subordinate.h`)
-as the memory. Eight programs ran with identical instruction counts and result
-signatures to the example platform; cycle counts differ because that memory has
-its own latency.
+`my_soc` gets `core/include`, MatchLib, SystemC and the three MatchLib defines,
+nothing else from this repository. Options, set before `add_subdirectory`:
+
+| Option | Default | |
+|---|---|---|
+| `MATCHLIB_ROOT` | `third_party/matchlib_kit` | your MatchLib kit |
+| `USE_LOCAL_SYSTEMC` | `ON` | `OFF`: use an installed SystemC, found through `SYSTEMC_HOME` |
+
+If your project already defines the targets `SystemC::systemc` or
+`spdlog::spdlog`, they are used as they are. SystemC and spdlog come as git
+submodules (`git submodule update --init systemc spdlog`).
 
 ```cpp
-#include "axiport/cycle6_cva6.h"
+#include "cycle6/cycle6_cva6.h"
 
-struct my_axi_config { enum { dataWidth = 128, addrWidth = 32, idWidth = 4, /* ... */ }; };
+// my_axi_config is your matchlib AXI config (an enum with dataWidth, addrWidth
+// and the other axi4 fields).
 
 struct my_core_config : cycle6::core_config_default {
-  static constexpr uint64_t reset_pc       = 0x80000000;
+  static constexpr uint64_t reset_pc          = 0x80000000;
+  static constexpr unsigned icache_size_bytes = 16384, icache_line_bits = 128;
+  static constexpr unsigned dcache_size_bytes = 32768, dcache_line_bits = 128;
   // regions that may be cached, `to` is the last address of a region
   static constexpr std::array<cycle6::region, 2> cacheable_regions = {{
       {0x80000000, 0x8FFFFFFF}, {0xA0000000, 0xA0FFFFFF}}};
@@ -116,7 +131,7 @@ SC_MODULE(MySoC) {
   axi::axi4<my_axi_config>::read::chan<>  rd{"rd"};
   axi::axi4<my_axi_config>::write::chan<> wr{"wr"};
   cycle6::cycle6_cva6<my_core_config, my_axi_config> core{"core"};
-  // ... your interconnect / memory / peripherals bound to rd, wr ...
+  // bind your interconnect, memory and peripherals to rd and wr
   SC_CTOR(MySoC) {
     core.clk(clk);  core.rst_bar(rst_bar);
     core.timer_irq(mtip);  core.soft_irq(msip);  core.ext_irq(seip);
@@ -126,7 +141,9 @@ SC_MODULE(MySoC) {
 ```
 
 Construct the channels inside an `sc_module`, as matchlib Connections
-requires. `core.cpu().printStats()` prints the pipeline statistics.
+requires. `core.cpu()` gives the statistics (`printStats()`, `cycles()`,
+`instructions()`), the start registers (`set_register`) and an optional hook
+that runs when the core waits in WFI (`set_wfi_hook`).
 
 If something else writes a memory area the core reads (an HTIF `tohost`, a
 mailbox, a buffer a DMA fills), make that area uncached before the
@@ -136,6 +153,42 @@ simulation starts; the core's caches are not coherent with other agents:
 core.set_uncached_window(0x80001000, 0x1000);
 ```
 
+### Building without CMake
+
+Compile your own files that include `cycle6/cycle6_cva6.h` with:
+
+```
+-std=c++17
+-DCONNECTIONS_ACCURATE_SIM=1 -DHLS_CATAPULT=1 -DENABLE_AC_VCD_TRACE=0
+```
+
+and these include paths, plus SystemC (`<kit>` is the MatchLib folder):
+
+```
+core/include
+<kit>/matchlib_examples/include
+<kit>/matchlib-main/cmod/include
+<kit>/matchlib_connections-master/include
+<kit>/ac_types-master/include
+<kit>/ac_simutils-master/include
+<kit>/ac_math-master/include
+<kit>/rapidjson-master/include
+<kit>/Boost-Preprocessor-master/include
+```
+
+Compile the core's own files separately, with the same flags plus
+`-DENABLE_AXI_PORT=1 -DENABLE_AXI_CONTENTION=1 -DENABLE_CYCLE6_MODEL=1
+-DENABLE_PIPELINED_ISS=1`, and the extra include paths `inc` and the spdlog
+headers. Your own files need neither:
+
+```
+core/src/cpu_handle.cpp
+src/CPU.cpp  src/CPU_P64_6_Cycle.cpp  src/Instruction.cpp
+src/MemoryInterface.cpp  src/Performance.cpp  src/Registers.cpp
+```
+
+Then link everything with SystemC and pthread.
+
 ### Ports
 
 | Port | Type | Meaning |
@@ -143,8 +196,8 @@ core.set_uncached_window(0x80001000, 0x1000);
 | `clk` | `sc_in<bool>` | core clock; the pipeline advances one stage step per rising edge |
 | `rst_bar` | `sc_in<bool>` | active-low reset of the AXI managers |
 | `timer_irq`, `soft_irq`, `ext_irq` | `sc_in<bool>` | MTIP, MSIP and SEIP lines (from your CLINT/PLIC) |
-| `axi_rd` | `axi4<AxiCfg>::read::manager<>` | AR / R |
-| `axi_wr` | `axi4<AxiCfg>::write::manager<>` | AW / W / B |
+| `axi_rd` | `axi4<AxiCfg>::read::manager<>` (`master<>` in older MatchLib) | AR / R |
+| `axi_wr` | `axi4<AxiCfg>::write::manager<>` (`master<>`) | AW / W / B |
 
 ### `AxiCfg` requirements
 
@@ -154,7 +207,12 @@ core.set_uncached_window(0x80001000, 0x1000);
 - `useBurst = 1` when a cache line is wider than the bus.
 - Any `idWidth`. The core uses ID 0 for every transaction, so it relies on the
   AXI rule that responses with one ID return in order.
-- The address must fit `addrWidth` (an out-of-range address is reported as an error).
+- The address must fit `addrWidth` (an out-of-range load or store is reported as
+  an error, an out-of-range instruction fetch takes an access fault).
+- A single read narrower than the bus sends the real address in AR, so a
+  peripheral can tell which register is read, and the data comes back on the
+  byte lanes of that address. With `useVariableBeatSize = 1` AR also carries the
+  access size. Without it a slave cannot see the size.
 
 ### `CoreCfg` fields
 
@@ -166,7 +224,7 @@ core.set_uncached_window(0x80001000, 0x1000);
 | `cacheable_base`, `cacheable_size` | 0x8000_0000, 1 GB (as in CVA6) | the single cacheable range used when `cacheable_regions` is empty |
 | `aux_queue_depth` | 8 | queued writes before the pipeline waits |
 | `arbiter_outstanding` | 4 | read requests the internal arbiter tracks; also the number of writes in flight without a B response |
-| `icache_line_bits`, `icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes` | 128 bits, 16 KB, 128 bits, 32 KB | the cache geometry in bits and bytes. It is set when the core is built (see Build); these fields have to say the same, otherwise it does not compile. The ways (`icache_ways` 4, `dcache_ways` 8) are fixed |
+| `icache_line_bits`, `icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes` | 128 bits, 16 KB, 128 bits, 32 KB | the cache geometry in bits and bytes. Lines are 128 to 2048 bits, a power of two; size / (ways x line bytes) must be a power of two. The ways (`icache_ways` 4, `dcache_ways` 8) are fixed. A line wider than the bus is refilled with one burst |
 | ISA | RV64IMAFDC, M/S/U, Sv39 | fixed in this version |
 
 ## How it works
@@ -204,7 +262,8 @@ for B (up to `arbiter_outstanding` in flight).
   The regions apply to code and data, as in CVA6. Code from outside the
   regions is not cached: each instruction is read over AXI as the 8 bytes around
   it (two reads if a 32-bit instruction crosses an 8-byte boundary), and nothing
-  is put in the I$. The pipeline waits for that read; in CVA6 only the fetch side
+  is put in the I$. Such a read is only sent once the fetch is certain, never
+  for a wrong path. The pipeline waits for that read; in CVA6 only the fetch side
   waits, so the timing of uncached code is approximate. You can also change the
   regions from your platform code before the simulation starts:
   `core.add_cacheable_region(from, to)` and `core.clear_cacheable_regions()` (the
@@ -230,8 +289,8 @@ for B (up to `arbiter_outstanding` in flight).
   supported.
 - **Compile-time checks.** The core refuses configurations that would hang or
   misbehave: `useWriteResponses` and `useLast` must be 1, `useWriteStrobes`
-  must be 1, a line wider than the bus needs `useBurst = 1`, and the geometry in
-  `CoreCfg` must match the build.
+  must be 1, a line wider than the bus needs `useBurst = 1`, and the cache
+  geometry in `CoreCfg` must be valid.
 - **Not coherent.** If another agent writes memory the core reads, put that
   range in an uncached window (`set_uncached_window`).
 
@@ -301,6 +360,7 @@ splitter allows only one outstanding transaction.
 - AXI error responses are reported as warnings; they do not raise access
   faults.
 - FENCE.I does not wait for buffered stores to drain first.
-- No ISA or cache-geometry options yet (see `CoreCfg`).
-- Linux boot needs your CLINT, PLIC, UART and a device tree; it has not been
-  run in this build.
+- The ISA and the cache ways cannot be changed yet.
+- Linux boot needs your CLINT, PLIC, UART and a device tree. It booted to a
+  shell on 26 Nov 2026 (64-bit AXI, latency 1, IPC 0.602 against 0.615 for the
+  TLM build) on a test platform that is not part of this repository.

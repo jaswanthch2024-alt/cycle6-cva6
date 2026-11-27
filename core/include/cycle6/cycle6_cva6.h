@@ -103,7 +103,8 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     cpu_->set_cache_geometry(CoreCfg::icache_size_bytes, ILB, CoreCfg::dcache_size_bytes, DLB);
     cpu_->set_register(2, CoreCfg::reset_sp); // x2 is sp
     cpu_->attach_axi_port(this, &clk, sc_time(10, SC_NS));
-    if (CoreCfg::cacheable_regions.size() == 0)
+    // if constexpr: a config that lists regions needs no base and size.
+    if constexpr (CoreCfg::cacheable_regions.size() == 0)
       cpu_->add_cacheable_region(CoreCfg::cacheable_base, CoreCfg::cacheable_base + CoreCfg::cacheable_size - 1);
     else
       for (const region &r : CoreCfg::cacheable_regions) cpu_->add_cacheable_region(r.from, r.to);

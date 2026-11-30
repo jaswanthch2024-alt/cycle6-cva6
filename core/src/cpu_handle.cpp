@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CpuHandle on top of the pipeline model.
+#ifndef ENABLE_AXI_PORT
+#error "Compile the core sources (core/src/*.cpp) with -DENABLE_AXI_PORT=1"
+#endif
 #include "cycle6/cpu_handle.h"
 
 #include <cstdio>

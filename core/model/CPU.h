@@ -9,6 +9,21 @@
 #ifndef CPU_BASE_H
 #define CPU_BASE_H
 
+// ENABLE_AXI_PORT alone selects the AXI-port core; it needs the Cycle6
+// pipeline and the AXI refill path, so switch those on too. (Without
+// ENABLE_AXI_CONTENTION refilled I$ lines would never be stored.)
+#ifdef ENABLE_AXI_PORT
+#ifndef ENABLE_AXI_CONTENTION
+#define ENABLE_AXI_CONTENTION 1
+#endif
+#ifndef ENABLE_CYCLE6_MODEL
+#define ENABLE_CYCLE6_MODEL 1
+#endif
+#ifndef ENABLE_PIPELINED_ISS
+#define ENABLE_PIPELINED_ISS 1
+#endif
+#endif
+
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
 #include "systemc"

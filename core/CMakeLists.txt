@@ -76,9 +76,7 @@ target_compile_definitions(cycle6_core PUBLIC
 
 # Only for building the model itself.
 target_include_directories(cycle6_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/model")
-target_compile_definitions(cycle6_core PRIVATE
-  ENABLE_PIPELINED_ISS=1 ENABLE_CYCLE6_MODEL=1 ENABLE_AXI_CONTENTION=1 ENABLE_AXI_PORT=1
-  SC_ALLOW_DEPRECATED_IEEE_API)
+target_compile_definitions(cycle6_core PRIVATE ENABLE_AXI_PORT=1 SC_ALLOW_DEPRECATED_IEEE_API)
 
 target_link_libraries(cycle6_core PUBLIC SystemC::systemc)
 if(TARGET spdlog::spdlog)

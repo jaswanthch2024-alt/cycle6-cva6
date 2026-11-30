@@ -178,9 +178,9 @@ core/include
 ```
 
 Compile the core's own files separately, with the same flags plus
-`-DENABLE_AXI_PORT=1 -DENABLE_AXI_CONTENTION=1 -DENABLE_CYCLE6_MODEL=1
--DENABLE_PIPELINED_ISS=1`, and the extra include paths `core/model` and the spdlog
-headers. Your own files need neither:
+`-DENABLE_AXI_PORT=1` (it switches on everything else the core needs; the core
+sources do not compile without it), and the extra include paths `core/model` and
+the spdlog headers. Your own files need neither:
 
 ```
 core/src/cpu_handle.cpp

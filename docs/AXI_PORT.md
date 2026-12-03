@@ -223,7 +223,7 @@ Then link everything with SystemC and pthread.
 | `reset_sp` | 0x9FFF_FFF8 (top of a 512 MB memory at 0x8000_0000, minus 8) | initial `sp`, as in the Cycle6 VP; crt0 normally sets its own. Set it yourself if your memory is somewhere else |
 | `cacheable_regions` | empty, so the one range below is used | a list of `{from, to}` regions that may be cached, `to` is the last address. Everything outside them is uncached (one AXI transfer per access), so put peripherals there. Regions can overlap |
 | `cacheable_base`, `cacheable_size` | 0x8000_0000, 1 GB (as in CVA6) | the single cacheable range used when `cacheable_regions` is empty |
-| `aux_queue_depth` | 8 | queued writes before the pipeline waits |
+| `aux_queue_depth` | 8 | write buffer entries (64-bit words, CVA6's `WtDcacheWbufDepth`) before a store waits |
 | `arbiter_outstanding` | 4 | read requests the internal arbiter tracks; also the number of writes in flight without a B response |
 | `icache_line_bits`, `icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes` | 128 bits, 16 KB, 128 bits, 32 KB | the cache geometry in bits and bytes. Lines are 128 to 2048 bits, a power of two; size / (ways x line bytes) must be a power of two. The ways (`icache_ways` 4, `dcache_ways` 8) are fixed. A line wider than the bus is refilled with one burst |
 | ISA | RV64IMAFDC, M/S/U, Sv39 | fixed in this version |
@@ -246,15 +246,29 @@ Inside the core:
 
 AUX is the only writer, so writes go straight to `axi_wr` without arbitration:
 AW and W are handed over independently, one write per cycle, without waiting
-for B (up to `arbiter_outstanding` in flight).
+for B (up to `arbiter_outstanding` in flight, CVA6's `DCACHE_MAX_TX` = 4).
 
 - **Caches hold data.** A fetch or load that hits reads the cache. A miss
   sends a line refill (INCR burst) and the instruction or load value comes from
   the returned line. The pipeline timing around a miss is the same as in the
   validated model: independent instructions keep going while the refill is out.
 - **Stores** are write-through, no write-allocate, as in CVA6's write-through
-  D$. Each committed store becomes one AXI write with strobes. A store to a
-  line that is in the D$ also updates the line.
+  D$. A store to a line that is in the D$ also updates the line.
+- **Write buffer**, as CVA6's `wt_dcache_wbuffer`: committed stores go into
+  `aux_queue_depth` entries of one 64-bit word each. A store to a word that is
+  already in the buffer is merged into it; otherwise it takes a free entry, and
+  waits if there is none. An entry is sent as soon as a write slot is free
+  (round robin), so merging saves writes only while stores queue up. A store
+  into a word that is already in flight is sent again after that write's B.
+  Each write is one beat of an aligned 1, 2, 4 or 8 bytes with strobes; bytes
+  of a word that do not form one such block go out as several writes (CVA6's
+  `toSize64`). So no write is wider than 8 bytes on any bus width, as in CVA6.
+- **Device registers are never merged.** Uncached writes, and writes to the
+  regions given with `add_nonidempotent_region(from, to)`, are handled as
+  CVA6's non-idempotent regions: one at a time and never merged, so every
+  value reaches the device. CVA6's config has no such region; set one for any
+  device that lies inside a cacheable region (the example platform does this
+  for its `tohost`/HALTER page at 0x9000_0000).
 - **Ordering.** A refill (I$ or D$) is not sent while a write to the same line
   is queued or waiting for its B response, so it never returns data older than
   a store the core already wrote; this also covers code the program writes.

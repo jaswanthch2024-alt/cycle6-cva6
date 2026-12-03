@@ -53,9 +53,12 @@ public:
   virtual bool addr_fits(uint64_t addr) const = 0;
 
   // AUX queue.
-  // Queue a write of 1, 2, 4 or 8 aligned bytes. Returns false when the queue
-  // is full, then try again next cycle.
-  virtual bool post_write(uint64_t addr, uint64_t value, int size) = 0;
+  // Put a write of 1, 2, 4 or 8 aligned bytes into the write buffer (stores
+  // to the same 64-bit word are merged, as in CVA6). An uncached write is
+  // never merged and waits until the previous uncached write is done (CVA6's
+  // non-idempotent handling), so device registers see every write. Returns
+  // false when it cannot be taken yet, then try again next cycle.
+  virtual bool post_write(uint64_t addr, uint64_t value, int size, bool uncached) = 0;
   // Queue a read of 1, 2, 4 or 8 aligned bytes, or of a whole D$ line when
   // size is -1 (addr must be line aligned). It runs after earlier writes.
   // Returns false when the queue is full.

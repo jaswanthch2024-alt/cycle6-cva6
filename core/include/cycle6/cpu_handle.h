@@ -27,6 +27,9 @@ public:
   virtual void add_cacheable_region(uint64_t from, uint64_t to) = 0;
   virtual void clear_cacheable_regions() = 0;
   virtual void set_uncached_window(uint64_t base, uint64_t size) = 0;
+  // Non-idempotent regions (devices), `to` is the last address. Writes there
+  // are never merged in the write buffer.
+  virtual void add_nonidempotent_region(uint64_t from, uint64_t to) = 0;
   // Called when the core waits in WFI, before it sleeps. A timer model can use
   // it to jump to its next interrupt. Optional.
   virtual void set_wfi_hook(std::function<void()> hook) = 0;

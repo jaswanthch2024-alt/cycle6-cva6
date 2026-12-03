@@ -155,6 +155,10 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   // Make [base, base+size) uncached inside the cacheable regions, for a
   // mailbox that something else writes. The caches are not coherent.
   void set_uncached_window(uint64_t base, uint64_t size) { cpu_->set_uncached_window(base, size); }
+  // Mark [from, to] non-idempotent (device registers): writes there are never
+  // merged in the write buffer, as CVA6's NonIdempotent regions. Uncached
+  // addresses are always treated so. None by default, as in CVA6's config.
+  void add_nonidempotent_region(uint64_t from, uint64_t to) { cpu_->add_nonidempotent_region(from, to); }
   // Cycles a refill waited for an earlier write to the same line.
   uint64_t refill_wait_cycles() const { return refill_wait_cycles_; }
 
@@ -182,15 +186,51 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
 
   bool addr_fits(uint64_t a) const override { return AxiCfg::addrWidth >= 64 || (a >> AxiCfg::addrWidth) == 0; }
 
-  // AxiPortIf: AUX queue
-  bool post_write(uint64_t addr, uint64_t value, int size) override {
-    if (aux_q_.size() >= CoreCfg::aux_queue_depth) return false;
-    aux_q_.push_back({AuxOp::WRITE, addr, value, size});
+  // Stores that were merged into a write buffer entry already holding their
+  // 64-bit word.
+  uint64_t write_merges() const { return write_merges_; }
+
+  // AxiPortIf: AUX writes go into the write buffer (as CVA6's
+  // wt_dcache_wbuffer). A store to a 64-bit word that is already in the
+  // buffer is merged into that entry, also while the word is in flight
+  // (the new bytes are sent again after its B). Otherwise it takes a free
+  // entry. False when no entry is free.
+  // Uncached writes are handled like CVA6's non-idempotent region: one at a
+  // time and never merged, so a device register gets every value.
+  bool post_write(uint64_t addr, uint64_t value, int size, bool uncached) override {
+    const uint64_t word = addr >> 3;
+    const unsigned off = static_cast<unsigned>(addr & 7);
+    int hit = -1, free_e = -1;
+    bool ni_pending = false;
+    for (unsigned i = 0; i < WBUF_DEPTH; i++) {
+      if (wbuf_[i].valid) {
+        if (wbuf_[i].ni) ni_pending = true;
+        if (wbuf_[i].word == word && !wbuf_[i].ni) hit = static_cast<int>(i);
+      } else if (free_e < 0) {
+        free_e = static_cast<int>(i);
+      }
+    }
+    if (uncached && ni_pending) return false;
+    const int e = (hit >= 0 && !uncached) ? hit : free_e;
+    if (e < 0) return false;
+    WbufEntry &x = wbuf_[e];
+    if (e == hit) {
+      write_merges_++;
+    } else {
+      x.word = word;
+      x.ni = uncached;
+    }
+    for (int i = 0; i < size; i++) {
+      const unsigned b = off + static_cast<unsigned>(i);
+      x.data[b] = static_cast<uint8_t>(value >> (8 * i));
+      x.valid |= static_cast<uint8_t>(1u << b);
+      x.dirty |= static_cast<uint8_t>(1u << b);
+    }
     return true;
   }
   bool post_read(uint64_t addr, int size) override {
     if (rd_pending_ || aux_q_.size() >= CoreCfg::aux_queue_depth) return false;
-    aux_q_.push_back({size < 0 ? AuxOp::READ_LINE : AuxOp::READ, addr, 0, size});
+    aux_q_.push_back({size < 0 ? AuxOp::READ_LINE : AuxOp::READ, addr, size});
     rd_pending_ = true;
     rd_done_ = false;
     return true;
@@ -203,7 +243,7 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     rd_pending_ = false;
     rd_done_ = false;
   }
-  bool aux_idle() const override { return aux_q_.empty() && !aux_busy_ && writes_out_ == 0; }
+  bool aux_idle() const override { return aux_q_.empty() && !aux_busy_ && wbuf_empty(); }
 
  private:
   struct LineState {
@@ -214,11 +254,24 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     uint8_t data[MAX_LINE_BYTES] = {};
   };
   struct AuxOp {
-    enum Kind { WRITE, READ, READ_LINE } kind;
+    enum Kind { READ, READ_LINE } kind;
     uint64_t addr;
-    uint64_t value;
     int size;
   };
+  // One write buffer entry: a 64-bit word and three bits per byte, as in
+  // wt_dcache_wbuffer: valid, dirty (not sent yet) and txblock (in flight).
+  struct WbufEntry {
+    uint64_t word = 0; // address >> 3
+    uint8_t data[8] = {};
+    uint8_t valid = 0, dirty = 0, txblock = 0;
+    bool ni = false; // uncached: not merged, see post_write
+  };
+  // A write sent and waiting for its B. ID 0, so B comes back in order.
+  struct WbufTx {
+    unsigned entry;
+    uint8_t be;
+  };
+  static constexpr unsigned WBUF_DEPTH = CoreCfg::aux_queue_depth;
 
   CpuHandle *cpu_ = nullptr;
   typename axi_::write::template chan<> idle_wch_;
@@ -228,19 +281,25 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   typename axi_names<typename axi_::read>::manager *mrd_[NUM_MASTERS];
   typename axi_names<typename axi_::write>::manager *mwr_[NUM_MASTERS];
   LineState lines_[2];
-  std::deque<AuxOp> aux_q_;
+  std::deque<AuxOp> aux_q_; // single reads
   bool aux_busy_ = false;
-  unsigned writes_out_ = 0; // writes still waiting for B
-  std::deque<uint64_t> sent_addr_; // their addresses, oldest first
-  std::deque<AddrPayload> aw_q_;    // AW and W not taken by the port yet
+  std::array<WbufEntry, WBUF_DEPTH> wbuf_;
+  std::deque<WbufTx> wbuf_tx_;    // writes waiting for B, oldest first
+  unsigned wbuf_rr_ = 0;          // round robin start for the next write
+  uint64_t write_merges_ = 0;
+  std::deque<AddrPayload> aw_q_;  // AW and W not taken by the port yet
   std::deque<WritePayload> w_q_;
 
+  bool wbuf_empty() const {
+    for (const auto &x : wbuf_)
+      if (x.valid) return false;
+    return true;
+  }
+  // A word of this line is in the write buffer (queued or in flight).
   bool write_pending_to(uint64_t line, unsigned lb) const {
     const uint64_t mask = ~static_cast<uint64_t>(lb - 1);
-    for (uint64_t a : sent_addr_)
-      if ((a & mask) == line) return true;
-    for (const auto &op : aux_q_)
-      if (op.kind == AuxOp::WRITE && (op.addr & mask) == line) return true;
+    for (const auto &x : wbuf_)
+      if (x.valid && ((x.word << 3) & mask) == line) return true;
     return false;
   }
   uint64_t refill_wait_cycles_ = 0;
@@ -293,11 +352,8 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   // Prepare one single beat write (AW and W with strobes). aux_thread() sends
   // AW and W without waiting for B, so writes stream. collect_b() takes the
   // B responses.
-  void send_write(int m, uint64_t addr, uint64_t value, int size) {
-    (void)m;
+  void send_write(uint64_t addr, uint64_t value, int size) {
     check_addr(addr);
-    writes_out_++;
-    sent_addr_.push_back(addr);
     const uint64_t base = addr & ~static_cast<uint64_t>(BUS_BYTES - 1);
     const unsigned lane = static_cast<unsigned>(addr - base);
     AddrPayload aw;
@@ -318,18 +374,62 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     w_q_.push_back(w);
   }
 
-  void push_writes(int m) {
-    (void)m;
+  void push_writes() {
     if (!aw_q_.empty() && aux_wr_.aw.PushNB(aw_q_.front())) aw_q_.pop_front();
     if (!w_q_.empty() && aux_wr_.w.PushNB(w_q_.front())) w_q_.pop_front();
   }
 
-  void collect_b(int m) {
+  // The write a set of byte enables gives, as CVA6's toSize64: all 8 bytes,
+  // an aligned 4 or 2 byte half, otherwise the lowest single byte. Bytes that
+  // are not one such block go out in several writes.
+  static void tx_block(uint8_t bd, unsigned &off, int &size) {
+    off = 0;
+    while (!(bd & (1u << off))) off++;
+    if (bd == 0xFF)
+      size = 8;
+    else if (bd == 0x0F || bd == 0xF0)
+      size = 4;
+    else if (bd == 0x03 || bd == 0x0C || bd == 0x30 || bd == 0xC0)
+      size = 2;
+    else
+      size = 1;
+  }
+
+  // Send the next write buffer word, round robin, if a TX slot is free. An
+  // entry with bytes in flight sends nothing more until their B is back, so
+  // two writes of one word never overtake each other.
+  void send_from_wbuf() {
+    if (wbuf_tx_.size() >= static_cast<unsigned>(CoreCfg::arbiter_outstanding)) return;
+    for (unsigned k = 0; k < WBUF_DEPTH; k++) {
+      const unsigned i = (wbuf_rr_ + k) % WBUF_DEPTH;
+      WbufEntry &x = wbuf_[i];
+      const uint8_t bd = x.txblock ? 0 : static_cast<uint8_t>(x.dirty & x.valid);
+      if (!bd) continue;
+      unsigned off;
+      int size;
+      tx_block(bd, off, size);
+      const uint8_t be = static_cast<uint8_t>(((1u << size) - 1) << off);
+      uint64_t value = 0;
+      for (int b = 0; b < size; b++) value |= static_cast<uint64_t>(x.data[off + b]) << (8 * b);
+      x.dirty &= static_cast<uint8_t>(~be);
+      x.txblock |= be;
+      wbuf_tx_.push_back({i, be});
+      send_write((x.word << 3) + off, value, size);
+      wbuf_rr_ = (i + 1) % WBUF_DEPTH;
+      return;
+    }
+  }
+
+  // A B response ends the oldest write. Its bytes leave the buffer unless a
+  // store wrote them again meanwhile; those are sent again.
+  void collect_b() {
     WRespPayload b;
-    (void)m;
-    while (writes_out_ > 0 && aux_wr_.b.PopNB(b)) {
-      writes_out_--;
-      sent_addr_.pop_front();
+    while (!wbuf_tx_.empty() && aux_wr_.b.PopNB(b)) {
+      const WbufTx t = wbuf_tx_.front();
+      wbuf_tx_.pop_front();
+      WbufEntry &x = wbuf_[t.entry];
+      x.txblock &= static_cast<uint8_t>(~t.be);
+      x.valid &= static_cast<uint8_t>(~(t.be & ~x.dirty));
       if (b.resp != axi::AXI4_Encoding::XRESP::OKAY)
         SC_REPORT_WARNING("cycle6_cva6", "AXI write got an error response");
     }
@@ -366,9 +466,9 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   void icache_thread() { line_loop(ICACHE); }
   void dcache_thread() { line_loop(DCACHE); }
 
-  // AUX: writes go out back to back, up to arbiter_outstanding without a B
-  // response. A read waits until all earlier writes are answered, so it sees
-  // them.
+  // AUX: the write buffer sends one write per cycle, up to
+  // arbiter_outstanding without a B response. A read waits until the write
+  // buffer is empty, so it sees every earlier store.
   void idle_thread() {
     idle_wsub_.reset();
     while (true) wait();
@@ -381,17 +481,12 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     wait();
     while (true) {
       wait();
-      collect_b(AUX);
-      if (!aux_q_.empty() && aux_q_.front().kind == AuxOp::WRITE &&
-          writes_out_ < static_cast<unsigned>(CoreCfg::arbiter_outstanding)) {
-        const AuxOp op = aux_q_.front();
-        aux_q_.pop_front();
-        send_write(AUX, op.addr, op.value, op.size);
-      }
-      push_writes(AUX); // one AW and one W per cycle at most
-      if (aux_q_.empty() || aux_q_.front().kind == AuxOp::WRITE) continue;
+      collect_b();
+      send_from_wbuf();
+      push_writes(); // one AW and one W per cycle at most
+      if (aux_q_.empty()) continue;
       const AuxOp op = aux_q_.front();
-      if (writes_out_ > 0) continue; // the read has to see the earlier writes
+      if (!wbuf_empty()) continue; // the read has to see the earlier writes
       aux_q_.pop_front();
       aux_busy_ = true;
       if (op.kind == AuxOp::READ) {

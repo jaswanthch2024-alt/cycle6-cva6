@@ -41,7 +41,8 @@ struct core_config_default {
   static constexpr unsigned dcache_size_bytes = 32768;
   static constexpr unsigned dcache_ways = DCACHE_WAYS;
   // The ISA is fixed: RV64IMAFDC, M/S/U, Sv39.
-  // How many writes and reads can wait in the AUX queue.
+  // Write buffer entries (64-bit words, as CVA6's WtDcacheWbufDepth), and
+  // single reads that can wait in the AUX queue.
   static constexpr unsigned aux_queue_depth = 8;
   // Reads the arbiter keeps track of, and writes in flight without a B
   // response.

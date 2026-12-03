@@ -56,6 +56,7 @@ public:
   void add_cacheable_region(uint64_t from, uint64_t to) override { cpu_.add_cacheable_region(from, to); }
   void clear_cacheable_regions() override { cpu_.clear_cacheable_regions(); }
   void set_uncached_window(uint64_t base, uint64_t size) override { cpu_.set_uncached_window(base, size); }
+  void add_nonidempotent_region(uint64_t from, uint64_t to) override { cpu_.add_nonidempotent_region(from, to); }
   void set_wfi_hook(std::function<void()> hook) override { cpu_.wfi_hook = std::move(hook); }
   uint64_t cycles() const override { return cpu_.getStats().cycles; }
   uint64_t instructions() const override { return Performance::getInstance()->getInstructions(); }

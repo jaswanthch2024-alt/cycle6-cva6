@@ -446,6 +446,9 @@ int sc_main(int argc, char *argv[]) {
   // which the platform writes too, so keep it out of the D$. Without the
   // option, 0x8000_1000 is normal program memory and stays cached.
   if (tohost_given) top.core.set_uncached_window(tohost & ~0xFFFULL, 0x1000);
+  // tohost and the HALTER result port are device registers inside the
+  // cacheable range: every write must reach them, so never merge them.
+  top.core.add_nonidempotent_region(0x90000000ULL, 0x900000FFULL);
   if (!cacheable.empty()) {
     top.core.clear_cacheable_regions();
     for (auto &r : cacheable) top.core.add_cacheable_region(r.first, r.second);
@@ -467,5 +470,6 @@ int sc_main(int argc, char *argv[]) {
   }
   std::cout << "AXI transfers at the memory: " << rb << " read beats, " << wb << " writes\n";
   std::cout << "D$ refills waiting for earlier writes: " << top.core.refill_wait_cycles() << " cycles\n";
+  std::cout << "Stores merged in the write buffer: " << top.core.write_merges() << "\n";
   return 0;
 }

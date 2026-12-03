@@ -4257,11 +4257,12 @@ uint64_t CPURV64P6_Cycle::axi_mem_read(uint64_t addr, int size) {
 // D$ is write through without allocate: a line that is there is updated, and
 // a line that is still being refilled gets the bytes when it arrives.
 void CPURV64P6_Cycle::axi_mem_write(uint64_t addr, uint64_t value, int size) {
-  if (is_cacheable(addr)) {
+  const bool cacheable = is_cacheable(addr);
+  if (cacheable) {
     if (!dcache.patch(addr, value, size) && dcache.tag_present(addr))
       dline_patches.push_back({addr, value, size});
   }
-  while (!axi_top->post_write(addr, value, size)) {
+  while (!axi_top->post_write(addr, value, size, !cacheable || is_nonidempotent(addr))) {
     axi_blk_wq_full++;
     axi_wait_cycle();
   }

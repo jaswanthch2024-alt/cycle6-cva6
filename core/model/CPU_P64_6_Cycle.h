@@ -71,6 +71,7 @@ public:
     // uncached. With no region at all, nothing is cached.
     void add_cacheable_region(uint64_t from, uint64_t to);
     void clear_cacheable_regions() { cacheable_regions.clear(); }
+    void add_nonidempotent_region(uint64_t from, uint64_t to) { ni_regions.push_back({from, to}); }
     // Make [base, base+size) uncached inside the cacheable regions, for
     // example a tohost mailbox that something else writes too.
     void set_uncached_window(uint64_t base, uint64_t size) {
@@ -554,6 +555,12 @@ private:
     bool is_cacheable(uint64_t pa) const {
       if (pa >= uncached_win_base && pa - uncached_win_base < uncached_win_size) return false;
       for (const Region &r : cacheable_regions)
+        if (pa >= r.from && pa <= r.to) return true;
+      return false;
+    }
+    std::vector<Region> ni_regions; // non-idempotent (devices), see cpu_handle.h
+    bool is_nonidempotent(uint64_t pa) const {
+      for (const Region &r : ni_regions)
         if (pa >= r.from && pa <= r.to) return true;
       return false;
     }

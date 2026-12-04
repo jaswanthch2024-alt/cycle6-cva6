@@ -16,11 +16,23 @@
 // The slave answers after a fixed number of cycles (--latency) and returns
 // read data in request order.
 //
+// The memory has byte enables by default: a write changes only its strobed
+// bytes and costs nothing extra. --ram-rmw or --ram-merge model a RAM
+// without byte enables behind a controller (ram_merge_ctrl.h): every RAM
+// read, write and read-modify-write takes RAM cycles, and the RAM does one
+// operation at a time, which delays the R and B answers.
+//
 // Usage: RISCV_VP_AXIPORT -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter]
-//                         [--cacheable FROM:TO]
+//                         [--cacheable FROM:TO] [--ram-rmw | --ram-merge N [--ram-keep-reads]]
+//                         [--ram-width BITS] [--ram-timing R,M,W]
 //   --cacheable  a cacheable region, TO is the last address. Can be given
 //                several times and replaces the regions from the config.
 //   --tohost  address of the riscv-tests tohost symbol (default 0x8000_1000)
+//   --ram-rmw         RAM without byte enables: one RMW per partially written word
+//   --ram-merge N     the same RAM behind a merge buffer of N words
+//   --ram-keep-reads  words read from the RAM stay in the merge buffer
+//   --ram-width BITS  RAM word width, at most the bus width (default: bus width)
+//   --ram-timing R,M,W  RAM cycles to read, modify, write (default 2,1,1)
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 #include <systemc.h>
 #include "cycle6/cycle6_cva6.h"
@@ -38,6 +50,7 @@
 #include <vector>
 #include <array>
 #include <functional>
+#include "ram_merge_ctrl.h"
 
 #ifndef AXIPORT_DATA_WIDTH
 #define AXIPORT_DATA_WIDTH 128
@@ -127,6 +140,13 @@ static bool load_ihex(const std::string &path, SparseMem &mem, uint64_t &entry) 
   return true;
 }
 
+// A RAM without byte enables and its controller, shared by the slaves.
+// free_at: when the RAM finishes its current operation.
+struct RamSide {
+  std::unique_ptr<RamMergeCtrl> ctrl;
+  sc_time free_at = SC_ZERO_TIME;
+};
+
 // AXI slave: memory and the benchmark devices
 template <typename Cfg>
 class TbSubordinate : public sc_module {
@@ -138,6 +158,7 @@ public:
   typename cycle6::axi_names<typename axi_::read>::subordinate rd;
   typename cycle6::axi_names<typename axi_::write>::subordinate wr;
   std::shared_ptr<SparseMem> mem = std::make_shared<SparseMem>(); // can be shared
+  std::shared_ptr<RamSide> ram; // null: memory with byte enables
   int latency = 0;
   uint64_t htif_tohost = 0x80001000ULL; // tohost symbol of riscv-tests, see --tohost
   uint64_t reads = 0, writes = 0;
@@ -184,6 +205,20 @@ private:
 
   sc_time due() const { return sc_time_stamp() + latency * period_; }
 
+  // The RAM is busy for `cycles` after its current operation; returns when
+  // it is done.
+  sc_time ram_reserve(unsigned cycles) {
+    const sc_time start = ram->free_at > sc_time_stamp() ? ram->free_at : sc_time_stamp();
+    ram->free_at = start + cycles * period_;
+    return ram->free_at;
+  }
+  // The same, and wait until the RAM is done (read data is needed now).
+  void ram_busy(unsigned cycles) {
+    if (!cycles) return;
+    const sc_time done = ram_reserve(cycles);
+    while (sc_time_stamp() < done) wait();
+  }
+
   void read_accept() {
     rd.ar.Reset();
     wait();
@@ -209,6 +244,15 @@ private:
         typename axi_::ReadPayload r;
         r.id = ar.id;
         r.resp = axi::AXI4_Encoding::XRESP::OKAY;
+        if (ram && in_dram(ram_addr(a))) {
+          uint8_t buf[BB];
+          ram_busy(ram->ctrl->read(ram_addr(a), buf, BB));
+          for (unsigned i = 0; i < BB; i++) r.data.set_slc(8 * i, NVUINTW(8)(buf[i]));
+          r.last = (b + 1 == beats);
+          rd.r.Push(r);
+          reads++;
+          continue;
+        }
         for (unsigned i = 0; i < BB; i++) {
           uint8_t v = 0;
           if (in_dram(ram_addr(a + i))) v = mem->read(ram_addr(a + i));
@@ -247,21 +291,26 @@ private:
       b.id = aw.id;
       b.resp = axi::AXI4_Encoding::XRESP::OKAY;
       const char *stop = nullptr;
+      unsigned ram_cycles = 0;
       for (unsigned k = 0; k < beats; k++, a += BB) {
         typename axi_::WritePayload w = wq.front();
         wq.pop_front();
         uint64_t val = 0;   // the strobed bytes, lowest first
         uint64_t first = 0; // address of the first strobed byte
         int n = 0;
+        uint8_t bytes[BB];
+        bool strb[BB];
         for (unsigned i = 0; i < BB; i++) {
-          if (!w.wstrb[i]) continue;
-          uint8_t byte = static_cast<uint8_t>(w.data.template slc<8>(8 * i).to_uint());
+          strb[i] = w.wstrb[i];
+          bytes[i] = static_cast<uint8_t>(w.data.template slc<8>(8 * i).to_uint());
+          if (!strb[i]) continue;
           if (n == 0) first = a + i;
-          if (n < 8) val |= static_cast<uint64_t>(byte) << (8 * n);
+          if (n < 8) val |= static_cast<uint64_t>(bytes[i]) << (8 * n);
           n++;
-          if (in_dram(ram_addr(a + i))) mem->write(ram_addr(a + i), byte);
+          if (!ram && in_dram(ram_addr(a + i))) mem->write(ram_addr(a + i), bytes[i]);
         }
         if (n == 0) continue;
+        if (ram && in_dram(ram_addr(a))) ram_cycles += ram->ctrl->write(ram_addr(a), bytes, strb, BB);
         if (first == HALTER) {
           if (val == 0xE000000CULL) {
             std::cout << "[HALTER] stop\n" << std::flush;
@@ -273,7 +322,13 @@ private:
           // HTIF console character: print it, then clear tohost so the
           // program's wait loop goes on.
           std::cout << static_cast<char>(val & 0xFF) << std::flush;
-          for (int i = 0; i < 8; i++) mem->write(htif_tohost + i, 0);
+          if (ram) {
+            const uint8_t z[8] = {};
+            const bool all[8] = {true, true, true, true, true, true, true, true};
+            ram_cycles += ram->ctrl->write(htif_tohost, z, all, 8);
+          } else {
+            for (int i = 0; i < 8; i++) mem->write(htif_tohost + i, 0);
+          }
         } else if (first == TO_HOST || first == htif_tohost) {
           if (val == 1) std::cout << "\n[HTIF] PASS\n" << std::flush;
           else if (val & 1) std::cout << "\n[HTIF] FAIL (test " << (val >> 1) << ")\n" << std::flush;
@@ -286,7 +341,14 @@ private:
         }
       }
       writes++;
-      bq_.push_back({due(), b});
+      // B leaves when the RAM has done what this write needed. A write that
+      // only went into the merge buffer is answered after the latency.
+      sc_time ready = due();
+      if (ram_cycles) {
+        const sc_time done = ram_reserve(ram_cycles);
+        if (done > ready) ready = done;
+      }
+      bq_.push_back({ready, b});
       if (stop && on_stop) on_stop(stop);
     }
   }
@@ -400,6 +462,9 @@ int sc_main(int argc, char *argv[]) {
   bool use_splitter = false;
   bool tohost_given = false;
   std::vector<std::pair<uint64_t, uint64_t>> cacheable;
+  bool ram_rmw = false, ram_keep = false;
+  int ram_merge = -1;
+  unsigned ram_width = AXIPORT_DATA_WIDTH, t_r = 2, t_m = 1, t_w = 1;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "-f" && i + 1 < argc) hex = argv[++i];
@@ -410,6 +475,13 @@ int sc_main(int argc, char *argv[]) {
       tohost_given = true;
     }
     else if (a == "--splitter") use_splitter = true;
+    else if (a == "--ram-rmw") ram_rmw = true;
+    else if (a == "--ram-merge" && i + 1 < argc) ram_merge = std::atoi(argv[++i]);
+    else if (a == "--ram-keep-reads") ram_keep = true;
+    else if (a == "--ram-width" && i + 1 < argc) ram_width = static_cast<unsigned>(std::atoi(argv[++i]));
+    else if (a == "--ram-timing" && i + 1 < argc) {
+      if (std::sscanf(argv[++i], "%u,%u,%u", &t_r, &t_m, &t_w) != 3) { std::cerr << "--ram-timing needs R,M,W\n"; return 1; }
+    }
     else if (a == "--cacheable" && i + 1 < argc) {
       std::string v = argv[++i];
       size_t c = v.find(':');
@@ -417,12 +489,14 @@ int sc_main(int argc, char *argv[]) {
       cacheable.push_back({std::strtoull(v.substr(0, c).c_str(), nullptr, 0), std::strtoull(v.substr(c + 1).c_str(), nullptr, 0)});
     }
     else {
-      std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n";
+      std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n"
+                 "       [--ram-rmw | --ram-merge N [--ram-keep-reads]] [--ram-width BITS] [--ram-timing R,M,W]\n";
       return 1;
     }
   }
   if (hex.empty()) {
-    std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n";
+    std::cerr << "Usage: " << argv[0] << " -f program.hex [--latency N] [--max-cycles N] [--tohost ADDR] [--splitter] [--cacheable FROM:TO]\n"
+                 "       [--ram-rmw | --ram-merge N [--ram-keep-reads]] [--ram-width BITS] [--ram-timing R,M,W]\n";
     return 1;
   }
 
@@ -454,10 +528,37 @@ int sc_main(int argc, char *argv[]) {
     for (auto &r : cacheable) top.core.add_cacheable_region(r.first, r.second);
   }
   load_ihex(hex, *top.subs[0]->mem, entry);
+  if (ram_rmw && ram_merge >= 0) { std::cerr << "--ram-rmw and --ram-merge exclude each other\n"; return 1; }
+  if (ram_keep && ram_merge <= 0) { std::cerr << "--ram-keep-reads needs --ram-merge N with N > 0\n"; return 1; }
+  if (ram_rmw || ram_merge >= 0) {
+    if (ram_width < 8 || ram_width > AXIPORT_DATA_WIDTH || (ram_width & (ram_width - 1))) {
+      std::cerr << "--ram-width must be a power of two from 8 to the bus width\n";
+      return 1;
+    }
+    RamMergeCtrl::Config rc;
+    rc.word_bytes = ram_width / 8;
+    rc.entries = ram_merge > 0 ? static_cast<unsigned>(ram_merge) : 0;
+    rc.keep_reads = ram_keep;
+    rc.t_read = t_r;
+    rc.t_modify = t_m;
+    rc.t_write = t_w;
+    auto mem = top.subs[0]->mem;
+    auto side = std::make_shared<RamSide>();
+    side->ctrl.reset(new RamMergeCtrl(rc, [mem](uint64_t a) { return mem->read(a); },
+                                      [mem](uint64_t a, uint8_t v) { mem->write(a, v); }));
+    for (auto *sub : top.subs) sub->ram = side; // one RAM behind both splitter ports
+  }
 
   std::cout << "Cycle6 AXI-port core: " << AXIPORT_DATA_WIDTH << "-bit AXI, entry 0x" << std::hex << entry
             << std::dec << ", memory latency " << latency << " cycles"
             << (use_splitter ? ", via matchlib AxiSplitter" : "") << "\n";
+  if (auto &side = top.subs[0]->ram) {
+    const auto &c = side->ctrl->config();
+    std::cout << "RAM without byte enables: " << 8 * c.word_bytes << "-bit words, "
+              << (c.entries ? "merge buffer of " + std::to_string(c.entries) + " words" + (c.keep_reads ? " (keeps reads)" : "")
+                            : std::string("one RMW per partial word"))
+              << ", read/modify/write " << c.t_read << "/" << c.t_modify << "/" << c.t_write << " cycles\n";
+  }
   sc_start();
   top.core.cpu().printStats();
   if (std::getenv("AXIPORT_DEBUG_STORES")) { // the last committed stores
@@ -471,5 +572,12 @@ int sc_main(int argc, char *argv[]) {
   std::cout << "AXI transfers at the memory: " << rb << " read beats, " << wb << " writes\n";
   std::cout << "D$ refills waiting for earlier writes: " << top.core.refill_wait_cycles() << " cycles\n";
   std::cout << "Stores merged in the write buffer: " << top.core.write_merges() << "\n";
+  if (auto &side = top.subs[0]->ram) {
+    const unsigned fc = side->ctrl->flush(); // words still in the merge buffer
+    const auto &st = side->ctrl->stats();
+    std::cout << "RAM: " << st.ram_reads << " reads, " << st.ram_writes << " writes, " << st.rmws << " RMW, "
+              << st.full_writes << " full-word writes, " << st.merges << " merged writes, " << st.buffer_reads
+              << " reads from the buffer, " << st.cycles << " busy cycles (" << fc << " to flush at the end)\n";
+  }
   return 0;
 }

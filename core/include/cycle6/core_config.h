@@ -14,6 +14,9 @@ struct region {
 // The ways of the two caches, fixed in this model.
 static constexpr unsigned ICACHE_WAYS = 4, DCACHE_WAYS = 8;
 
+// Write buffer models, see core_config_default::write_buffer.
+enum wbuf_kind { WBUF_WT, WBUF_HPD };
+
 // Core settings. Derive from this and change what you need.
 struct core_config_default {
   // First fetch address. The constructor argument overrides it.
@@ -41,9 +44,21 @@ struct core_config_default {
   static constexpr unsigned dcache_size_bytes = 32768;
   static constexpr unsigned dcache_ways = DCACHE_WAYS;
   // The ISA is fixed: RV64IMAFDC, M/S/U, Sv39.
-  // Write buffer entries (64-bit words, as CVA6's WtDcacheWbufDepth), and
-  // single reads that can wait in the AUX queue.
+  // Write buffer entries (as CVA6's WtDcacheWbufDepth), and single reads
+  // that can wait in the AUX queue.
   static constexpr unsigned aux_queue_depth = 8;
+  // Write buffer model.
+  //   WBUF_WT:  CVA6's wt_dcache_wbuffer. Entries are 64-bit words, sent as
+  //             soon as a write slot is free. Fits a 64-bit AXI bus.
+  //   WBUF_HPD: HPDcache's hpdcache_wbuf with entries one AXI beat wide.
+  //             An entry stays open for wbuf_threshold cycles after its last
+  //             store, so stores to the same beat merge and go out as one
+  //             write. A read of its line, or an uncached store, sends it
+  //             earlier.
+  static constexpr wbuf_kind write_buffer = WBUF_WT;
+  // WBUF_HPD only: cycles an entry stays open after its last store. CVA6
+  // configures its HPDcache with 2. 0 sends at once.
+  static constexpr unsigned wbuf_threshold = 2;
   // Reads the arbiter keeps track of, and writes in flight without a B
   // response.
   static constexpr int arbiter_outstanding = 4;

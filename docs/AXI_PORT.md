@@ -74,10 +74,35 @@ build_axiport/RISCV_VP_AXIPORT -f tests/hex/int_alu_bench.hex --latency 2
 | `--splitter` | route through matchlib's `AxiSplitter` (DRAM on one port, devices on the other) instead of connecting the memory directly |
 | `--tohost ADDR` | address of the riscv-tests `tohost` symbol (default 0x8000_1000); HTIF console output is printed |
 | `--max-cycles N` | stop after N cycles |
+| `--ram-rmw` | the DRAM is a RAM without byte enables: every write that does not cover a whole RAM word is a read-modify-write (RMW) |
+| `--ram-merge N` | the same RAM behind a merge buffer of N words in the memory controller (see below) |
+| `--ram-keep-reads` | with `--ram-merge`: words read from the RAM stay in the buffer, so a later partial write to them needs no RAM read |
+| `--ram-width BITS` | RAM word width, a power of two up to the bus width (default: the bus width) |
+| `--ram-timing R,M,W` | RAM cycles to read, modify and write a word (default 2,1,1) |
 
 The example platform is the reference for "does it run": it holds memory,
 the HTIF `tohost`, the benchmark result port (0x9000_0018) and a minimal UART
 (0x1000_0000).
+
+By default its memory has byte enables: a write changes only its strobed
+bytes and costs nothing beyond `--latency`. With `--ram-rmw` or `--ram-merge`
+the DRAM is modelled as a RAM that only reads and writes whole words, behind
+a controller (`tools/axiport/ram_merge_ctrl.h`, usable on its own):
+
+- A write that covers a whole word is one RAM write. A partial word needs an
+  RMW: read the word, put the new bytes in, write it back.
+- `--ram-merge N` keeps partial words in a buffer of N entries, one per RAM
+  word. Later writes to the same word merge into it. An entry leaves when its
+  place is needed (least recently used first) or at the end of the run: as a
+  plain write if all its bytes were written, otherwise as one RMW for all the
+  writes merged into it. Reads see the buffered bytes, so data is always the
+  newest. This is not in CVA6: CVA6's memories all have byte enables.
+- The RAM does one operation at a time, not pipelined. Every operation takes
+  its `--ram-timing` cycles; an R answer waits for its RAM read, and a B waits
+  for the RAM work its write caused (a write that only went into the buffer
+  is answered after `--latency`).
+- The run prints RAM reads, writes, RMWs, full-word writes, merged writes,
+  reads answered from the buffer and the RAM busy cycles.
 
 ## Core and system folders
 
@@ -223,7 +248,9 @@ Then link everything with SystemC and pthread.
 | `reset_sp` | 0x9FFF_FFF8 (top of a 512 MB memory at 0x8000_0000, minus 8) | initial `sp`, as in the Cycle6 VP; crt0 normally sets its own. Set it yourself if your memory is somewhere else |
 | `cacheable_regions` | empty, so the one range below is used | a list of `{from, to}` regions that may be cached, `to` is the last address. Everything outside them is uncached (one AXI transfer per access), so put peripherals there. Regions can overlap |
 | `cacheable_base`, `cacheable_size` | 0x8000_0000, 1 GB (as in CVA6) | the single cacheable range used when `cacheable_regions` is empty |
-| `aux_queue_depth` | 8 | write buffer entries (64-bit words, CVA6's `WtDcacheWbufDepth`) before a store waits |
+| `aux_queue_depth` | 8 | write buffer entries (CVA6's `WtDcacheWbufDepth`) before a store waits |
+| `write_buffer` | `WBUF_WT` | `WBUF_WT`: CVA6's `wt_dcache_wbuffer`, 64-bit entries (fits a 64-bit bus). `WBUF_HPD`: HPDcache's `hpdcache_wbuf` with entries one AXI beat wide, for wider buses. See "Write buffer" below |
+| `wbuf_threshold` | 2 (as CVA6 configures HPDcache) | `WBUF_HPD` only: cycles an entry stays open after its last store. 0 sends at once |
 | `arbiter_outstanding` | 4 | read requests the internal arbiter tracks; also the number of writes in flight without a B response |
 | `icache_line_bits`, `icache_size_bytes`, `dcache_line_bits`, `dcache_size_bytes` | 128 bits, 16 KB, 128 bits, 32 KB | the cache geometry in bits and bytes. Lines are 128 to 2048 bits, a power of two; size / (ways x line bytes) must be a power of two. The ways (`icache_ways` 4, `dcache_ways` 8) are fixed. A line wider than the bus is refilled with one burst |
 | ISA | RV64IMAFDC, M/S/U, Sv39 | fixed in this version |
@@ -254,7 +281,8 @@ for B (up to `arbiter_outstanding` in flight, CVA6's `DCACHE_MAX_TX` = 4).
   validated model: independent instructions keep going while the refill is out.
 - **Stores** are write-through, no write-allocate, as in CVA6's write-through
   D$. A store to a line that is in the D$ also updates the line.
-- **Write buffer**, as CVA6's `wt_dcache_wbuffer`: committed stores go into
+- **Write buffer** (`write_buffer = WBUF_WT`, the default), as CVA6's
+  `wt_dcache_wbuffer`: committed stores go into
   `aux_queue_depth` entries of one 64-bit word each. A store to a word that is
   already in the buffer is merged into it; otherwise it takes a free entry, and
   waits if there is none. An entry is sent as soon as a write slot is free
@@ -263,6 +291,16 @@ for B (up to `arbiter_outstanding` in flight, CVA6's `DCACHE_MAX_TX` = 4).
   Each write is one beat of an aligned 1, 2, 4 or 8 bytes with strobes; bytes
   of a word that do not form one such block go out as several writes (CVA6's
   `toSize64`). So no write is wider than 8 bytes on any bus width, as in CVA6.
+- **Bus-wide write buffer** (`write_buffer = WBUF_HPD`), for buses wider than
+  64 bits, where the default buffer leaves most of each beat unused. It follows
+  HPDcache's `hpdcache_wbuf` (the other D$ CVA6 can use), with `wbufWords` set
+  so an entry is one AXI beat. An entry is OPEN after its first store and takes
+  every store to its beat; it is sent `wbuf_threshold` cycles after its last
+  store (the timer restarts on each store), or earlier when a refill or single
+  read touches it or an uncached store comes. While it waits for a write slot it
+  still takes stores. Once sent it is not changed; a later store to the same
+  beat takes a new entry. Each entry goes out as one beat with the strobes of
+  the bytes written. At 64 bits this is CVA6's HPDcache write buffer.
 - **Device registers are never merged.** Uncached writes, and writes to the
   regions given with `add_nonidempotent_region(from, to)`, are handled as
   CVA6's non-idempotent regions: one at a time and never merged, so every

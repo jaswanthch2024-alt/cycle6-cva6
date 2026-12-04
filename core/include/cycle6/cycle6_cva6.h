@@ -29,6 +29,7 @@
 #include <axi/axi4.h>
 #include <axi/AxiArbiter.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -198,6 +199,7 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   // Uncached writes are handled like CVA6's non-idempotent region: one at a
   // time and never merged, so a device register gets every value.
   bool post_write(uint64_t addr, uint64_t value, int size, bool uncached) override {
+    if (HPD) return hpd_post_write(addr, value, size, uncached);
     const uint64_t word = addr >> 3;
     const unsigned off = static_cast<unsigned>(addr & 7);
     int hit = -1, free_e = -1;
@@ -272,6 +274,18 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     uint8_t be;
   };
   static constexpr unsigned WBUF_DEPTH = CoreCfg::aux_queue_depth;
+  static constexpr bool HPD = CoreCfg::write_buffer == WBUF_HPD;
+  // WBUF_HPD: one entry is one AXI beat, as hpdcache_wbuf with wbufWords =
+  // bus width / 64. OPEN takes stores and counts down, PEND waits for a
+  // write slot (still takes stores), SENT waits for B.
+  struct HpdEntry {
+    enum State { FREE, OPEN, PEND, SENT } st = FREE;
+    uint64_t tag = 0; // address / BUS_BYTES
+    bool uc = false;  // uncached: never merged
+    unsigned cnt = 0;
+    uint8_t data[BUS_BYTES] = {};
+    bool be[BUS_BYTES] = {};
+  };
 
   CpuHandle *cpu_ = nullptr;
   typename axi_::write::template chan<> idle_wch_;
@@ -287,20 +301,122 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
   std::deque<WbufTx> wbuf_tx_;    // writes waiting for B, oldest first
   unsigned wbuf_rr_ = 0;          // round robin start for the next write
   uint64_t write_merges_ = 0;
+  std::array<HpdEntry, WBUF_DEPTH> hpd_;
+  std::deque<unsigned> hpd_pend_; // entries to send, in order
+  std::deque<unsigned> hpd_sent_; // entries waiting for B, oldest first
   std::deque<AddrPayload> aw_q_;  // AW and W not taken by the port yet
   std::deque<WritePayload> w_q_;
 
   bool wbuf_empty() const {
+    if (HPD) {
+      for (const auto &x : hpd_)
+        if (x.st != HpdEntry::FREE) return false;
+      return true;
+    }
     for (const auto &x : wbuf_)
       if (x.valid) return false;
     return true;
   }
-  // A word of this line is in the write buffer (queued or in flight).
+  // [a, a + n) and [b, b + m) overlap.
+  static bool overlap(uint64_t a, unsigned n, uint64_t b, unsigned m) { return a < b + m && b < a + n; }
+  // Bytes of this line are in the write buffer (queued or in flight).
   bool write_pending_to(uint64_t line, unsigned lb) const {
-    const uint64_t mask = ~static_cast<uint64_t>(lb - 1);
+    if (HPD) {
+      for (const auto &x : hpd_)
+        if (x.st != HpdEntry::FREE && overlap(x.tag * BUS_BYTES, BUS_BYTES, line, lb)) return true;
+      return false;
+    }
     for (const auto &x : wbuf_)
-      if (x.valid && ((x.word << 3) & mask) == line) return true;
+      if (x.valid && overlap(x.word << 3, 8, line, lb)) return true;
     return false;
+  }
+
+  // WBUF_HPD. A store merges into an OPEN or PEND entry of its beat (and
+  // restarts the OPEN timer), otherwise takes a free entry. An entry already
+  // SENT is not touched: the store takes a new entry. An uncached store is
+  // never merged, only one is in the buffer at a time, and it sends every
+  // OPEN entry first so it stays behind the earlier stores.
+  bool hpd_post_write(uint64_t addr, uint64_t value, int size, bool uncached) {
+    const uint64_t tag = addr / BUS_BYTES;
+    const unsigned off = static_cast<unsigned>(addr % BUS_BYTES);
+    int hit = -1, free_e = -1;
+    for (unsigned i = 0; i < WBUF_DEPTH; i++) {
+      const HpdEntry &x = hpd_[i];
+      if (x.st == HpdEntry::FREE) {
+        if (free_e < 0) free_e = static_cast<int>(i);
+      } else if (uncached && x.uc) {
+        return false;
+      } else if (!uncached && !x.uc && x.tag == tag && (x.st == HpdEntry::OPEN || x.st == HpdEntry::PEND)) {
+        hit = static_cast<int>(i);
+      }
+    }
+    const int e = hit >= 0 ? hit : free_e;
+    if (e < 0) return false;
+    HpdEntry &x = hpd_[e];
+    if (e == hit) {
+      write_merges_++;
+      x.cnt = 0;
+    } else {
+      x.tag = tag;
+      x.uc = uncached;
+      x.cnt = 0;
+      std::fill(std::begin(x.be), std::end(x.be), false);
+      if (uncached) hpd_close(0, ~0u);
+      if (uncached || CoreCfg::wbuf_threshold == 0) {
+        x.st = HpdEntry::PEND;
+        hpd_pend_.push_back(static_cast<unsigned>(e));
+      } else {
+        x.st = HpdEntry::OPEN;
+      }
+    }
+    for (int i = 0; i < size; i++) {
+      x.data[off + i] = static_cast<uint8_t>(value >> (8 * i));
+      x.be[off + i] = true;
+    }
+    return true;
+  }
+  // Send the OPEN entries that touch [a, a + n) (a read hit, or all of them).
+  void hpd_close(uint64_t a, unsigned n) {
+    for (unsigned i = 0; i < WBUF_DEPTH; i++) {
+      HpdEntry &x = hpd_[i];
+      if (x.st == HpdEntry::OPEN && (n == ~0u || overlap(x.tag * BUS_BYTES, BUS_BYTES, a, n))) {
+        x.st = HpdEntry::PEND;
+        hpd_pend_.push_back(i);
+      }
+    }
+  }
+  // One cycle of the OPEN timers: an entry with no store for wbuf_threshold
+  // cycles is sent (cnt == threshold - 1, as hpdcache_wbuf).
+  void hpd_tick() {
+    for (unsigned i = 0; i < WBUF_DEPTH; i++) {
+      HpdEntry &x = hpd_[i];
+      if (x.st != HpdEntry::OPEN) continue;
+      if (x.cnt + 1 >= CoreCfg::wbuf_threshold) {
+        x.st = HpdEntry::PEND;
+        hpd_pend_.push_back(i);
+      } else {
+        x.cnt++;
+      }
+    }
+  }
+  // Send the oldest PEND entry as one beat, if a write slot is free.
+  void hpd_send() {
+    if (hpd_pend_.empty() || hpd_sent_.size() >= static_cast<unsigned>(CoreCfg::arbiter_outstanding)) return;
+    const unsigned i = hpd_pend_.front();
+    hpd_pend_.pop_front();
+    HpdEntry &x = hpd_[i];
+    x.st = HpdEntry::SENT;
+    hpd_sent_.push_back(i);
+    send_beat(x.tag * BUS_BYTES, x.data, x.be);
+  }
+  void hpd_collect_b() {
+    WRespPayload b;
+    while (!hpd_sent_.empty() && aux_wr_.b.PopNB(b)) {
+      hpd_[hpd_sent_.front()].st = HpdEntry::FREE;
+      hpd_sent_.pop_front();
+      if (b.resp != axi::AXI4_Encoding::XRESP::OKAY)
+        SC_REPORT_WARNING("cycle6_cva6", "AXI write got an error response");
+    }
   }
   uint64_t refill_wait_cycles_ = 0;
   bool rd_pending_ = false, rd_done_ = false, rd_err_ = false;
@@ -368,6 +484,29 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     for (int i = 0; i < size; i++) {
       w.data.set_slc(8 * (lane + i), NVUINTW(8)(static_cast<unsigned>((value >> (8 * i)) & 0xFF)));
       w.wstrb[lane + i] = 1;
+    }
+    if (axi_::LAST_WIDTH > 0) w.last = 1;
+    aw_q_.push_back(aw);
+    w_q_.push_back(w);
+  }
+
+  // Prepare one full-width beat at base with the given byte enables
+  // (WBUF_HPD).
+  void send_beat(uint64_t base, const uint8_t *data, const bool *be) {
+    check_addr(base);
+    AddrPayload aw;
+    aw.id = 0;
+    aw.addr = base;
+    if (axi_::ALEN_WIDTH > 0) aw.len = 0;
+    if (axi_::ASIZE_WIDTH > 0) aw.size = log2u(BUS_BYTES);
+    if (axi_::BURST_WIDTH > 0) aw.burst = axi::AXI4_Encoding::AXBURST::INCR;
+    WritePayload w;
+    w.data = 0;
+    w.wstrb = 0;
+    for (unsigned i = 0; i < BUS_BYTES; i++) {
+      if (!be[i]) continue;
+      w.data.set_slc(8 * i, NVUINTW(8)(data[i]));
+      w.wstrb[i] = 1;
     }
     if (axi_::LAST_WIDTH > 0) w.last = 1;
     aw_q_.push_back(aw);
@@ -447,6 +586,7 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
       // Wait while a write to the same line is in flight. AXI does not order
       // reads against writes. This also covers code the program wrote.
       if (write_pending_to(l.addr, l.lb)) {
+        if (HPD) hpd_close(l.addr, l.lb); // a read hit sends the entry now
         refill_wait_cycles_++;
         continue;
       }
@@ -481,8 +621,15 @@ class cycle6_cva6 : public sc_core::sc_module, public riscv_axi::AxiPortIf {
     wait();
     while (true) {
       wait();
-      collect_b();
-      send_from_wbuf();
+      if (HPD) {
+        hpd_collect_b();
+        hpd_tick();
+        if (!aux_q_.empty()) hpd_close(0, ~0u); // the read waits for an empty buffer
+        hpd_send();
+      } else {
+        collect_b();
+        send_from_wbuf();
+      }
       push_writes(); // one AW and one W per cycle at most
       if (aux_q_.empty()) continue;
       const AuxOp op = aux_q_.front();

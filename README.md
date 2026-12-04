@@ -674,7 +674,7 @@ the opposite and over-charges trivial divides by about 3 cycles (`docs/BUGS.md` 
 | MMIO loads go through the D$ timing check | An ordinary UART load can count one D$ miss (audit F04) |
 | No RTL reference for Linux boot or DMA | The co-sim testbench runs bare-metal programs only |
 | RV32 6-stage model is not updated | Lacks cache model, CSR_File, MMU — suitable for bare-metal RV32 only |
-| No write-combining (TLM VP) | Stores drain one at a time; real HW coalesces adjacent stores. The AXI-port core models CVA6's coalescing write buffer, see `docs/AXI_PORT.md` |
+| No write-combining (TLM VP) | Stores drain one at a time; real HW coalesces adjacent stores. The AXI-port core models CVA6's coalescing write buffer, and optionally an HPDcache-style buffer one bus beat wide, see `docs/AXI_PORT.md` |
 | Single-core | No cache coherence protocol needed or modelled |
 
 ---

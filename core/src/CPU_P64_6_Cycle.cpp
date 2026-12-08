@@ -100,6 +100,16 @@ CPURV64P6_Cycle::CPURV64P6_Cycle(sc_core::sc_module_name const &name,
     }
   }
   load_hit_slots_active = load_hit_penalty;
+  if (const char *ct = std::getenv("VP_CVA6_TIMING")) {
+    cva6_timing = std::atoi(ct) != 0;
+    if (cva6_timing) {
+      waw_mode = 2;           // CVA6's rule for every writer, loads included
+      load_addr_penalty = 0;  // that rule covers what B9 charged for
+      dmiss_extra = 3;        // 7 cycles per D$ miss, as the RTL
+      logger->info("VP_CVA6_TIMING=1: 32-bit fetch, same-register wait, shorter D$ miss (BUGS.md B18)");
+    }
+  }
+  if (const char *wb = std::getenv("VP_WAW_BUBBLE")) waw_mode = std::atoi(wb);
   if (const char *db = std::getenv("VP_DMISS_BLOCK")) dmiss_block = std::atoi(db);
   if (const char *dx = std::getenv("VP_DMISS_EXTRA")) {
     dmiss_extra = std::atoi(dx);
@@ -318,6 +328,11 @@ void CPURV64P6_Cycle::cycle_thread() {
             fetch_id_next.is_ras_return
           });
         }
+        if (fetch_pair.valid && fetch_queue.size() < FETCH_QUEUE_CAPACITY) {
+          fetch_queue.push_back({fetch_pair.pc, fetch_pair.instr, true, fetch_pair.taken,
+                                 fetch_pair.target, false, false});
+        }
+        fetch_pair.valid = false;
         fetch_id_next.valid = false;
       }
 
@@ -596,6 +611,7 @@ void CPURV64P6_Cycle::PCGen_stage() {
 // =============================================================================
 
 void CPURV64P6_Cycle::Fetch_stage() {
+  fetch_pair.valid = false;
   // Flush: cancel pending I$ miss and inject bubble.
   if (flush_pipeline) {
     icache_miss_remaining = 0;
@@ -869,6 +885,37 @@ void CPURV64P6_Cycle::Fetch_stage() {
       taken_redirect_bubble = true;
     } else if (is_c) {
       next_pc -= 2;
+    }
+    // CVA6 fetches 32 bits a cycle. A 16-bit instruction in the upper half of
+    // the word this one ended in arrives together with it.
+    const uint64_t npc = current_pc + (is_c ? 2 : 4);
+    if (cva6_timing && !taken && (npc & 3) == 2 && (npc >> 12) == (current_pc >> 12) &&
+        fetch_queue.size() + 2 <= FETCH_QUEUE_CAPACITY) {
+      uint32_t half = 3; // 3: not a 16-bit instruction
+#ifdef ENABLE_AXI_PORT
+      if (is_cacheable(fetch_pa)) {
+        if (const uint8_t *l = icache.line_data(npc)) {
+          const uint64_t o = npc & (icache.line_bytes() - 1);
+          half = l[o] | (static_cast<uint32_t>(l[o + 1]) << 8);
+        }
+      }
+#else
+      uint32_t word = 0;
+      if (npc / icache.line_bytes() == current_pc / icache.line_bytes() &&
+          fetch_instruction(fetch_pa + (npc - current_pc), word))
+        half = word & 0xFFFF;
+#endif
+      if ((half & 3) != 3) {
+        uint64_t tgt2 = 0;
+        const bool taken2 = cva6_predict(npc, half, true, tgt2);
+        fetch_pair = {true, npc, half, taken2, taken2 ? tgt2 : 0};
+        if (taken2) {
+          next_pc = tgt2;
+          taken_redirect_bubble = true;
+        } else {
+          next_pc = npc + 2;
+        }
+      }
     }
     return;
   }
@@ -1738,7 +1785,6 @@ void CPURV64P6_Cycle::Issue_stage() {
   //   1  default: extra cycle for back-to-back ALU/multiply writes to one rd.
   //   2  CVA6's general rule, wait while any uncommitted instruction writes
   //      the same rd. Worse overall because the load case is not right yet.
-  static const int waw_mode = [] { const char *e = std::getenv("VP_WAW_BUBBLE"); return e ? std::atoi(e) : 1; }();
   const bool waw_bubble = (waw_mode == 1);
   const bool waw_clobber = (waw_mode == 2);
   if (waw_mode == 0 && issue_ex_reg.valid) {

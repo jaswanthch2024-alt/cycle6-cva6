@@ -925,3 +925,53 @@ its fix, verified down to ~0.0% error.
   0x771153e19c617790): RTL 3,774,612 cycles / 2,076,365 instr (IPC 0.550), VP 4,030,227 / 2,076,354 (IPC 0.515):
   **cycles +6.77%, IPC −6.34%**. Mispredicts 269,506 vs 269,508; D$ misses 301 RTL. The earlier "+1.2%" was not
   a valid comparison. Cause not yet isolated (branch counts match, so a pipeline effect).
+
+### B18. 32-bit fetch, same-register wait after loads, and D$ miss time *(2026-12-08, opt-in: `VP_CVA6_TIMING=1`)*
+- **Method.** Small loops, same ELF on the VP and the CVA6 RTL co-sim, 20,480 iterations each: loops copied from
+  crc32 and qsort, register-pair loops, and loads that all hit or all miss.
+- **Found:**
+  1. *Fetch.* The VP fetched one instruction per cycle. CVA6 fetches 32 bits, so a 16-bit instruction in the
+     upper half of the word arrives with the one before it. This was most of the open `median` gap (§B17):
+     +6.77% → +1.67% from this change alone.
+  2. *Same destination register.* A write to a register that an uncommitted instruction also writes waits for
+     that commit, loads included: load→ALU +1, ALU→load +1, load→load +3 cycles, for D$ hits and misses.
+     The default model charges these only for ALU/multiply pairs (§B12).
+  3. *§B9 load→address penalty.* With rule 2 in place the RTL shows no extra 2 cycles when a loaded value
+     reaches an address through ALU ops. The pointer chase of §B9 is still exact without the penalty.
+  4. *D$ miss.* An isolated miss costs 7 cycles on the RTL; with rule 2 on, the VP charged 9
+     (`dmiss_extra` 5 → 3). `dmiss_d16` stays exact.
+- **`VP_CVA6_TIMING=1`** turns all four on. It is off by default, so the frozen configuration and the
+  published numbers are unchanged. All register-pair and hit/miss probes are then within 9 cycles of the RTL.
+- **Timed-region cycles, error against RTL** (AXI-port core, 64-bit AXI, `--latency 1`; + = VP slower):
+
+  | Program | Default | `VP_CVA6_TIMING=1` |
+  |---|---:|---:|
+  | CoreMark (30 iter.) | +2.39% | −1.14% |
+  | Dhrystone | −1.66% | −1.24% |
+  | median | +6.77% | +1.72% |
+  | crc32 | −15.53% | −0.00% |
+  | sha | −4.91% | +1.79% |
+  | bitcount | +3.95% | −0.95% |
+  | locality | −7.26% | +1.73% |
+  | cache_sweep | −1.16% | −1.32% |
+  | SpMV double / integer | +1.19% / +1.98% | −0.65% / +0.12% |
+  | qsort | −13.51% | **−21.85%** |
+  | dijkstra | +1.51% | **−6.80%** |
+  | mem_contention | +5.07% | **+10.60%** |
+  | div_stress | +1.74% | **+4.40%** |
+  | stringsearch (very short) | −9.45% | −10.32% |
+  | fp_stress / fp_bench | +3.22% / +0.35% | unchanged |
+  | int_alu, int_indep, int_nobranch, long_test3, robust_stress, ptr_chase | within 0.03% | unchanged |
+
+  Over these 23 programs the mean absolute error goes from 3.55% to 2.97%, the median from 1.74% to 1.14%, and
+  the number within 2% from 13 to 17. Program results are identical in both settings.
+- **Linux boot** (TLM `CYCLE6_AXI` build, to the shell; no RTL reference): default 136,596,724 instr /
+  222,179,066 cycles, IPC 0.615 (the frozen numbers, unchanged); with `VP_CVA6_TIMING=1` 135,873,819 /
+  218,352,975, IPC 0.622, predict rate 76.1%.
+- **Open:**
+  - qsort: in its byte-swap loop (two loads, two stores) the RTL takes about 1.6 cycles more per iteration than
+    the VP. Loads alone, stores alone and one load with one store match, so it is an interaction the VP lacks.
+    CVA6's address-bits-[11:3] store buffer check was tried and does not explain it.
+  - mem_contention: I$ and D$ misses together (§B7, §B15).
+  - dijkstra and div_stress: not analysed; for divides see the note in §B15.
+

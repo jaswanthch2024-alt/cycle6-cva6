@@ -398,6 +398,12 @@ cycle adds directly to each miss. Through `AxiSplitter` the memory-bound
 programs are slower again (up to +18% on mem_contention), because that
 splitter allows only one outstanding transaction.
 
+## Newer timing rules (`VP_CVA6_TIMING=1`)
+
+Set this environment variable to model CVA6's 32-bit fetch, its wait on a reused destination register and a
+7-cycle D$ miss. It is off by default, so the results above stay as published. It is closer to the RTL on most
+programs but worse on a few; the table is in `docs/BUGS.md` §B18.
+
 ## Limitations of this version
 
 - **Timing in your interconnect is not validated against the CVA6 RTL.** The

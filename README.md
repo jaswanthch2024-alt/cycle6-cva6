@@ -363,6 +363,7 @@ what-if experiments only, not an RTL-accuracy claim:
 | `VP_ICACHE_POLICY=X` / `VP_DCACHE_POLICY=X` | (falls back to `VP_CACHE_POLICY`, else LFSR) | Same six policies, set **independently** per cache — overrides `VP_CACHE_POLICY` for just that one cache, so I$ and D$ policy can be swept separately without confounding the other cache's behavior. |
 | `VP_AXI_BEATS=N` | Per-cache, derived from each cache's own line width (2 at the 64-bit/16-byte default) | Overrides the INCR burst length per refill for **both** caches uniformly. Lower = fewer beats = cheaper misses, same miss *count* — isolates the cycle-cost of AXI bus width without a separate build. |
 | `VP_BP=legacy` | CVA6 frontend rules | Original VP predictor (comparison only) |
+| `VP_CVA6_TIMING=1` | off | Newer RTL-probed timing: 32-bit fetch, CVA6's same-register wait, no load-to-address penalty, 7-cycle D$ miss. Off so the published numbers reproduce (`docs/BUGS.md` §B18) |
 | `VP_LOAD_LAT=N` (1–4) | 2 | D$-hit load-use stall cycles (1 = old model) |
 | `VP_WAW_BUBBLE=0/1/2` | 1 | Same-register stall: 0 = old shift-bubble rule, 2 = faithful commit wait (§B12) |
 | `VP_DMISS_EXTRA=N` / `VP_DMISS_BLOCK=N` | 5 / 3 | D$ miss fill tail and how much of it blocks the next miss (0 = old model) |
@@ -623,6 +624,9 @@ benchmark's own timed region (its CSR counter readings) on both sides:
 | cache_sweep (2 MB cold + 4 KB hot) | 10,283,200 | 10,163,638 | −1.16% |
 | locality (96 KB cold + 4 KB hot) | 7,439,113 | 6,898,872 | −7.26% |
 | mem_contention (I$+D$ stress) | 4,334,798 | 4,554,375 | +5.07% |
+
+These are the default settings. With `VP_CVA6_TIMING=1` several rows change (CoreMark −1.14%,
+median +1.72%, mean error over 23 programs 3.55% → 2.97%) and a few get worse, see `docs/BUGS.md` §B18.
 
 `median` was first compared across two different binaries (+1.2%, now retracted); the row above
 is the same-ELF result, `docs/BUGS.md` §B17. Branch mispredict counts match the RTL within 0.7% on

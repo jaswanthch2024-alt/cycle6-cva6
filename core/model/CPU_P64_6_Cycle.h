@@ -450,6 +450,15 @@ private:
     std::vector<FetchQueueEntry> fetch_queue;
     static constexpr size_t FETCH_QUEUE_CAPACITY{4};
 
+    // VP_CVA6_TIMING=1: the timing rules measured with the RTL probes
+    // (BUGS.md B18). Off by default, so the published results stay the same.
+    bool cva6_timing{false};
+    int waw_mode{1};            // same-register rule, see Issue_stage
+    // With cva6_timing: a 16-bit instruction in the same 32-bit fetch word as
+    // the one just fetched goes into the queue with it.
+    struct { bool valid{false}; uint64_t pc{0}; uint32_t instr{0};
+             bool taken{false}; uint64_t target{0}; } fetch_pair;
+
     // L1 geometry of cv64a6_imafdc_sv39 (128-bit = 16 B lines, 256 sets):
     // I$ 16 KB 4-way, D$ 32 KB 8-way. D$ sets and line size can be overridden
     // at build time, e.g. -DVP_DCACHE_LINE_BYTES=128 -DVP_DCACHE_SETS=32
